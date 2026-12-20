@@ -250,7 +250,8 @@ struct ColumnRecord {
     biome: u16,
     legacy_biome: u8,
     block: u16,
-    legacy_block: u16,
+    // ID 4095 with data 15 occupies 0xffff, so NO_INDEX is a valid legacy key.
+    legacy_block: Option<u16>,
 }
 
 impl Default for ColumnRecord {
@@ -264,7 +265,7 @@ impl Default for ColumnRecord {
             biome: NO_INDEX,
             legacy_biome: NO_LEGACY_BIOME,
             block: NO_INDEX,
-            legacy_block: NO_INDEX,
+            legacy_block: None,
         }
     }
 }
@@ -390,7 +391,7 @@ impl ColumnData {
             biome,
             legacy_biome: scanned.legacy_biome.unwrap_or(NO_LEGACY_BIOME),
             block,
-            legacy_block: scanned.legacy_block.unwrap_or(NO_INDEX),
+            legacy_block: scanned.legacy_block,
         };
     }
 
@@ -406,7 +407,7 @@ impl ColumnData {
             biome: self.biomes.get(record.biome as usize).map(String::as_str),
             legacy_biome: legacy_biome(record.legacy_biome),
             block: self.blocks.get(record.block as usize),
-            legacy_block: legacy_block(record.legacy_block),
+            legacy_block: record.legacy_block,
         }
     }
 
@@ -447,14 +448,6 @@ fn height(value: i32) -> Option<i32> {
 
 fn legacy_biome(value: u8) -> Option<u8> {
     if value == NO_LEGACY_BIOME {
-        None
-    } else {
-        Some(value)
-    }
-}
-
-fn legacy_block(value: u16) -> Option<u16> {
-    if value == NO_INDEX {
         None
     } else {
         Some(value)
@@ -693,6 +686,7 @@ mod tests {
             biome_data: Vec::new(),
             blocks: Vec::new(),
             data: Vec::new(),
+            add: None,
         }
     }
 
@@ -880,6 +874,7 @@ mod tests {
                 biome_data: Vec::new(),
                 blocks,
                 data: vec![0u8; 2048],
+                add: None,
             }],
             format: ChunkFormat::Legacy,
             legacy_biomes: Some(LegacyBiomes::Columns(vec![2u8; 256])),
@@ -892,6 +887,18 @@ mod tests {
         assert_eq!(scanned.block, None);
         assert_eq!(scanned.legacy_block, Some(1 << 4));
         assert_eq!(scanned.surface_color, 0x7f7f7f);
+    }
+
+    #[test]
+    fn legacy_add_max_key_is_distinct_from_an_empty_column() {
+        let mut data = ColumnData::new(0, 0, 2, 1);
+        let scanned = ScannedColumn {
+            legacy_block: Some(0xffff),
+            ..ScannedColumn::default()
+        };
+        data.set(0, &scanned);
+        assert_eq!(data.column(0, 0).unwrap().legacy_block, Some(0xffff));
+        assert_eq!(data.column(1, 0).unwrap().legacy_block, None);
     }
 
     #[test]
