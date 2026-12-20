@@ -302,14 +302,8 @@ fn finish(
     buffers.shade(w, h, options);
     let mut pixels = Vec::with_capacity(w * h * 4);
     for color in buffers.surface {
-        if color == 0 {
-            pixels.extend_from_slice(&[0, 0, 0, 0]);
-        } else {
-            pixels.push(((color >> 16) & 0xFF) as u8);
-            pixels.push(((color >> 8) & 0xFF) as u8);
-            pixels.push((color & 0xFF) as u8);
-            pixels.push(0xFF);
-        }
+        // ARGB to RGBA. Shading can turn a visible block completely black.
+        pixels.extend_from_slice(&color.rotate_left(8).to_be_bytes());
     }
 
     RenderResult {
@@ -321,9 +315,11 @@ fn finish(
     }
 }
 
+const OPAQUE: u32 = 0xff00_0000;
+
 /// The buffers a render accumulates into: one entry per pixel, row-major.
 struct Buffers {
-    /// Color of the block that colors each column.
+    /// ARGB. Only columns without a visible block have zero alpha.
     surface: Vec<u32>,
     /// Color of the terrain under any water.
     floor: Vec<u32>,
@@ -426,10 +422,12 @@ fn draw_chunk(
 
             // Without water rendering the map shows the surface block's own
             // color (water blocks are not transparent, so they keep theirs).
-            buffers.surface[index] = if options.water {
-                scanned.surface_color
+            buffers.surface[index] = if scanned.surface_y.is_none() {
+                0
+            } else if options.water {
+                OPAQUE | scanned.surface_color
             } else {
-                scanned.block_color
+                OPAQUE | scanned.block_color
             };
             if options.water {
                 buffers.floor[index] = scanned.floor_color;
@@ -470,7 +468,7 @@ fn shade_pass(
                 // Underwater: blend surface water color toward the sea floor.
                 let depth = (wh - th).max(1) as f32;
                 let ratio = 0.5 - 0.5 / 40.0 * depth;
-                surface[index] = blend(surface[index], floor[index], ratio);
+                surface[index] = OPAQUE | blend(surface[index], floor[index], ratio);
             } else if options.shading {
                 let z_shade = if h == 1 {
                     0.0
@@ -496,7 +494,7 @@ fn shade_pass(
                     let altitude = ((wh - 64) as f32 * 12.0 / 256.0).clamp(-4.0, 12.0);
                     shade += altitude;
                 }
-                surface[index] = shade_color(surface[index], (shade * 8.0) as i32);
+                surface[index] = OPAQUE | shade_color(surface[index], (shade * 8.0) as i32);
             }
         }
     }
@@ -529,6 +527,18 @@ fn blend(a: u32, b: u32, ratio: f32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn black_pixels_stay_opaque_beside_empty_columns() {
+        let mut buffers = Buffers::new(2, 2, 0, 0, false);
+        // A shadow clamped to black, an empty column, a blend rounded down
+        // to black, and a black surface at sea level on flat terrain.
+        buffers.surface = vec![OPAQUE | 0x010101, 0, OPAQUE | 0x010101, OPAQUE];
+        buffers.water_y = vec![72, 64, 64, 64];
+        buffers.terrain_y = vec![72, 64, 63, 64];
+        buffers.shade(2, 2, &RenderOptions::default());
+        assert_eq!(buffers.surface, [OPAQUE, 0, OPAQUE, OPAQUE]);
+    }
 
     #[test]
     fn streamed_coordinates_follow_storage_order_and_reject_unrelated_chunks() {
@@ -593,7 +603,7 @@ mod tests {
             [(32, 16), (16, 8), (4, 2), (2, 1)]
         );
         let mut fine = Buffers::new(4, 2, 0, 0, false);
-        fine.surface.fill(0x404040);
+        fine.surface.fill(OPAQUE | 0x404040);
         fine.water_y = vec![64, 50, 65, 50, 64, 50, 65, 50];
         fine.terrain_y = fine.water_y.clone();
         let image = finish(fine.sample(4, 2, 2), 2, 1, &options, Vec::new());
@@ -609,7 +619,7 @@ mod tests {
         for (width, height) in [(3, 1), (1, 3), (1, 1)] {
             let count = width * height;
             let heights = &[64, 65, 66][..count];
-            let mut surface = vec![0x404040; count];
+            let mut surface = vec![OPAQUE | 0x404040; count];
             shade_pass(
                 &mut surface,
                 &[0; 3][..count],
@@ -620,9 +630,12 @@ mod tests {
                 &options,
             );
             if count == 1 {
-                assert_eq!(surface, [0x404040]);
+                assert_eq!(surface, [OPAQUE | 0x404040]);
             } else {
-                assert_eq!(surface, [0x484848, 0x606060, 0x484848]);
+                assert_eq!(
+                    surface,
+                    [OPAQUE | 0x484848, OPAQUE | 0x606060, OPAQUE | 0x484848]
+                );
             }
         }
     }
