@@ -133,6 +133,40 @@ impl ParseError {
     }
 }
 
+/// Only the streamed renderer can discard fields. Keep unfiltered subtrees
+/// for palettes (including arbitrary state properties), data and biomes.
+/// Discarded fields still go through the same decoder and validation limits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Projection {
+    Full,
+    Chunk,
+    Level,
+    Section,
+    Heightmaps,
+    Discard,
+}
+
+impl Projection {
+    fn field(self, name: &str) -> Self {
+        use Projection::*;
+        match (self, name) {
+            (Full, _) => Full,
+            (Chunk | Level, "xPos" | "yPos" | "zPos") | (Chunk, "DataVersion") => Full,
+            (Chunk, "Level") => Level,
+            (Chunk | Level, "sections" | "Sections") => Section,
+            (Level, "Biomes") => Full,
+            (Level, "Heightmaps") => Heightmaps,
+            (Heightmaps, "WORLD_SURFACE") => Full,
+            (
+                Section,
+                "Y" | "block_states" | "biomes" | "Palette" | "BlockStates" | "Blocks" | "Data"
+                | "Add",
+            ) => Full,
+            _ => Discard,
+        }
+    }
+}
+
 /// A cursor over a byte slice used during NBT parsing.
 struct Reader<'a> {
     data: &'a [u8],
@@ -207,37 +241,29 @@ impl<'a> Reader<'a> {
         Ok(self.read_i64()? as u64)
     }
 
-    fn read_string(&mut self) -> Result<String, ParseError> {
+    fn read_text(&mut self) -> Result<std::borrow::Cow<'a, str>, ParseError> {
         let len = self.read_u16()? as usize;
         let bytes = self.read_bytes(len)?;
         // Java's DataOutput.writeUTF uses modified UTF-8 for NUL and
         // supplementary characters. Ordinary UTF-8 stays on the fast path.
-        cesu8::from_java_cesu8(bytes)
-            .map(|text| text.into_owned())
-            .map_err(|e| ParseError::InvalidString { msg: e.to_string() })
+        cesu8::from_java_cesu8(bytes).map_err(|e| ParseError::InvalidString { msg: e.to_string() })
     }
 
-    fn read_name(&mut self) -> Result<String, ParseError> {
-        // A name of zero length is used for root compounds / list elements.
-        self.read_string()
-    }
-
-    /// Reads a single tag value (with a name if `named` is true).
-    fn read_tag(&mut self, named: bool) -> Result<(u8, String, Nbt), ParseError> {
-        let id = self.read_u8()?;
-        if id == tag_id::END {
-            return Ok((id, String::new(), Nbt::Byte(0)));
-        }
-        let name = if named {
-            self.read_name()?
+    fn array_bytes(
+        &mut self,
+        width: usize,
+        projection: Projection,
+    ) -> Result<&'a [u8], ParseError> {
+        let len = self.read_u32()? as usize;
+        let bytes = self.read_bytes(len.checked_mul(width).ok_or(ParseError::UnexpectedEnd)?)?;
+        Ok(if projection == Projection::Discard {
+            &[]
         } else {
-            String::new()
-        };
-        let value = self.read_value(id)?;
-        Ok((id, name, value))
+            bytes
+        })
     }
 
-    fn read_value(&mut self, id: u8) -> Result<Nbt, ParseError> {
+    fn read_value(&mut self, id: u8, projection: Projection) -> Result<Nbt, ParseError> {
         if self.depth >= 128 {
             return Err(ParseError::TooDeep);
         }
@@ -249,42 +275,42 @@ impl<'a> Reader<'a> {
             tag_id::LONG => Ok(Nbt::Long(self.read_i64()?)),
             tag_id::FLOAT => Ok(Nbt::Float(self.read_f32()?)),
             tag_id::DOUBLE => Ok(Nbt::Double(self.read_f64()?)),
-            tag_id::BYTE_ARRAY => {
-                let len = self.read_u32()? as usize;
-                Ok(Nbt::ByteArray(self.read_bytes(len)?.to_vec()))
+            tag_id::BYTE_ARRAY => Ok(Nbt::ByteArray(self.array_bytes(1, projection)?.to_vec())),
+            tag_id::STRING => {
+                let text = self.read_text()?;
+                Ok(Nbt::String(if projection == Projection::Discard {
+                    String::new()
+                } else {
+                    text.into_owned()
+                }))
             }
-            tag_id::STRING => Ok(Nbt::String(self.read_string()?)),
-            tag_id::LIST => self.read_list(),
-            tag_id::COMPOUND => self.read_compound(),
-            tag_id::INT_ARRAY => {
-                let len = self.read_u32()? as usize;
-                if len > self.remaining() / 4 {
-                    return Err(ParseError::UnexpectedEnd);
-                }
-                let mut out = Vec::with_capacity(len);
-                for _ in 0..len {
-                    out.push(self.read_i32()?);
-                }
-                Ok(Nbt::IntArray(out))
-            }
-            tag_id::LONG_ARRAY => {
-                let len = self.read_u32()? as usize;
-                if len > self.remaining() / 4 {
-                    return Err(ParseError::UnexpectedEnd);
-                }
-                let mut out = Vec::with_capacity(len);
-                for _ in 0..len {
-                    out.push(self.read_i64()?);
-                }
-                Ok(Nbt::LongArray(out))
-            }
+            tag_id::LIST => self.read_list(projection),
+            tag_id::COMPOUND => self.read_compound(projection),
+            tag_id::INT_ARRAY => Ok(Nbt::IntArray(
+                self.array_bytes(4, projection)?
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(i32::from_be_bytes)
+                    .collect(),
+            )),
+            tag_id::LONG_ARRAY => Ok(Nbt::LongArray(
+                self.array_bytes(8, projection)?
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(i64::from_be_bytes)
+                    .collect(),
+            )),
             other => Err(ParseError::InvalidTagId(other)),
         };
         self.depth -= 1;
         value
     }
 
-    fn read_list(&mut self) -> Result<Nbt, ParseError> {
+    fn read_list(&mut self, projection: Projection) -> Result<Nbt, ParseError> {
         let element_id = self.read_u8()?;
         let len = self.read_u32()? as usize;
         if len == 0 {
@@ -294,26 +320,35 @@ impl<'a> Reader<'a> {
         if len > self.remaining() || len > 1_048_576 {
             return Err(ParseError::UnexpectedEnd);
         }
-        let mut items = Vec::with_capacity(len);
+        let keep = projection != Projection::Discard;
+        let mut items = Vec::with_capacity(if keep { len } else { 0 });
         for _ in 0..len {
-            if element_id == tag_id::COMPOUND {
+            let item = if element_id == tag_id::COMPOUND {
                 // List elements of compound type have no name prefix.
-                items.push(self.read_compound()?);
+                self.read_compound(projection)?
             } else {
-                items.push(self.read_value(element_id)?);
+                self.read_value(element_id, projection)?
+            };
+            if keep {
+                items.push(item);
             }
         }
         Ok(Nbt::List(items))
     }
 
-    fn read_compound(&mut self) -> Result<Nbt, ParseError> {
+    fn read_compound(&mut self, projection: Projection) -> Result<Nbt, ParseError> {
         let mut fields: Vec<(String, Nbt)> = Vec::new();
         loop {
-            let (id, name, value) = self.read_tag(true)?;
+            let id = self.read_u8()?;
             if id == tag_id::END {
                 return Ok(Nbt::Compound(fields));
             }
-            fields.push((name, value));
+            let name = self.read_text()?;
+            let field = projection.field(&name);
+            let value = self.read_value(id, field)?;
+            if field != Projection::Discard {
+                fields.push((name.into_owned(), value));
+            }
         }
     }
 }
@@ -321,13 +356,21 @@ impl<'a> Reader<'a> {
 /// Reads a complete named NBT tree from `data`, returning the root tag and
 /// its name.
 pub fn read(data: &[u8]) -> Result<(String, Nbt), String> {
+    read_projected(data, Projection::Full)
+}
+
+pub(crate) fn read_terrain(data: &[u8]) -> Result<Nbt, String> {
+    read_projected(data, Projection::Chunk).map(|(_, root)| root)
+}
+
+fn read_projected(data: &[u8], projection: Projection) -> Result<(String, Nbt), String> {
     let mut r = Reader::new(data);
     let id = r.read_u8().map_err(|e| e.describe())?;
     if id != tag_id::COMPOUND {
         return Err(format!("expected root compound tag, found tag id {id}"));
     }
-    let name = r.read_name().map_err(|e| e.describe())?;
-    let root = r.read_compound().map_err(|e| e.describe())?;
+    let name = r.read_text().map_err(|e| e.describe())?.into_owned();
+    let root = r.read_compound(projection).map_err(|e| e.describe())?;
     Ok((name, root))
 }
 
@@ -357,6 +400,57 @@ mod tests {
         assert_eq!(name, "\u{1f600}");
         assert!(read(&[10, 0, 1, 0xc0, 0]).is_err());
         assert!(read(&[10, 0, 3, 0xed, 0xa0, 0xbd, 0]).is_err());
+    }
+
+    #[test]
+    fn discarded_fields_are_still_validated() {
+        // An unused compound list with a modified UTF-8 string and an array.
+        let mut bytes = b"\x0a\0\0\x09\0\x04List\x0a\0\0\0\x01\x08\0\x01s\0\x02\xc0\x80".to_vec();
+        bytes.extend_from_slice(b"\x0c\0\x01a\0\0\0\x01abcdefgh\0\x03\0\x04xPos\0\0\0\x07\0");
+        let projected = read_terrain(&bytes).unwrap();
+        assert!(projected.get("List").is_none());
+        assert_eq!(projected.get("xPos").and_then(Nbt::as_i32), Some(7));
+        assert!(read(&bytes).unwrap().1.get("List").is_some());
+        for i in 0..bytes.len() {
+            assert_eq!(
+                read_terrain(&bytes[..i]).unwrap_err(),
+                read(&bytes[..i]).unwrap_err()
+            );
+        }
+        for (i, &original) in bytes.iter().enumerate() {
+            let mut mutated = bytes.clone();
+            mutated[i] = !original;
+            assert_eq!(
+                read_terrain(&mutated).err(),
+                read(&mutated).err(),
+                "byte {i}"
+            );
+        }
+        let mut deep = b"\x0a\0\0".repeat(130);
+        deep.extend([0; 130]);
+        assert_eq!(
+            read_terrain(&deep).unwrap_err(),
+            "NBT nesting limit exceeded"
+        );
+    }
+
+    #[test]
+    fn terrain_keeps_legacy_grid_and_arrays_with_signed_values() {
+        let mut data = b"\x0a\0\0\x0a\0\x05Level\x0b\0\x06Biomes\0\0\0\x02".to_vec();
+        data.extend(i32::MIN.to_be_bytes());
+        data.extend(1234i32.to_be_bytes());
+        data.extend_from_slice(b"\x0a\0\x0aHeightmaps\x0c\0\x0dWORLD_SURFACE\0\0\0\x01");
+        data.extend((-123456789i64).to_be_bytes());
+        data.extend([0; 3]);
+        let root = read_terrain(&data).unwrap();
+        let level = root.get("Level").unwrap();
+        assert!(matches!(level.get("Biomes"),Some(Nbt::IntArray(ids)) if ids == &[i32::MIN,1234]));
+        let height = level
+            .get("Heightmaps")
+            .unwrap()
+            .get("WORLD_SURFACE")
+            .unwrap();
+        assert_eq!(height.as_long_array().unwrap(), &[-123456789]);
     }
 
     #[test]

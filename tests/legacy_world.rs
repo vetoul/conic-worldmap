@@ -187,18 +187,27 @@ fn make_world(dir: &Path, data_version: i32, chunk: Vec<u8>) {
     write_region(dir, 0, 0, &chunk);
 }
 
-fn render_16x16(world: &mut WorldMap) -> Vec<u8> {
-    let result = world
-        .render(
-            &RenderRequest::new(8, 8, 16, 16),
-            &RenderOptions {
-                water: true,
-                shading: false,
-                altitude_shading: false,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+fn render_16x16(world: &mut WorldMap, bytes: &[u8]) -> Vec<u8> {
+    let request = RenderRequest::new(8, 8, 16, 16);
+    let options = RenderOptions {
+        water: true,
+        shading: false,
+        altitude_shading: false,
+        ..Default::default()
+    };
+    let result = world.render(&request, &options).unwrap();
+    let streamed = conic_worldmap::render_streamed(
+        world.level().data_version,
+        &request,
+        &options,
+        conic_worldmap::VerticalView::Surface,
+        |_, _, out| {
+            out.extend_from_slice(bytes);
+            Ok(true)
+        },
+    )
+    .unwrap();
+    assert_eq!(result.pixels, streamed.pixels);
     assert_eq!(result.pixels.len(), 16 * 16 * 4);
     result.pixels
 }
@@ -211,7 +220,7 @@ fn renders_palette_format_world() {
 
     let mut world = WorldMap::open(&dir).unwrap();
     assert_eq!(world.level().data_version, 1631);
-    let pixels = render_16x16(&mut world);
+    let pixels = render_16x16(&mut world, &palette_chunk(1631));
 
     let opaque = pixels.chunks_exact(4).filter(|p| p[3] != 0).count();
     assert_eq!(opaque, 16 * 16, "grass surface should cover the chunk");
@@ -239,7 +248,7 @@ fn renders_pre_flattening_world() {
 
     let mut world = WorldMap::open(&dir).unwrap();
     assert_eq!(world.level().data_version, 1343);
-    let pixels = render_16x16(&mut world);
+    let pixels = render_16x16(&mut world, &legacy_chunk(1343));
 
     let opaque = pixels.chunks_exact(4).filter(|p| p[3] != 0).count();
     assert_eq!(opaque, 16 * 16, "grass surface should cover the chunk");

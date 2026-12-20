@@ -28,7 +28,7 @@ const NO_LEGACY_BIOME: u8 = u8::MAX;
 /// This is the single place that decides which block colors a column, where
 /// the water surface is and which height it has; [`crate::render`] turns the
 /// colors into pixels and [`ColumnData`] keeps the rest.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ScannedColumn<'a> {
     /// Highest y holding any non-air block, transparent blocks included.
     pub top_y: Option<i32>,
@@ -103,13 +103,24 @@ pub(crate) fn scan_view<'a>(
         }
         let section_defs = defs.get(section_index).map(Vec::as_slice).unwrap_or(&[]);
 
-        for cy in (0..16usize).rev() {
-            let height = section.y * 16 + cy as i32;
-            match view {
-                VerticalView::Below(max) | VerticalView::Caves(max) if height > max => continue,
-                VerticalView::Layer(y) if height != y => continue,
-                _ => {}
+        let base = section.y * 16;
+        let top = match view {
+            VerticalView::Surface => 15,
+            VerticalView::Below(max) | VerticalView::Caves(max) if max >= base => {
+                max.min(base + 15) - base
             }
+            VerticalView::Layer(y) if (base..=base + 15).contains(&y) => y - base,
+            _ => continue,
+        } as usize;
+        // A section without indices repeats palette entry zero. One visit
+        // records the highest visible block, a cave gap or the water surface.
+        let uniform = section.blocks.is_empty() && section.block_data.is_empty();
+        let bottom = if uniform || matches!(view, VerticalView::Layer(_)) {
+            top
+        } else {
+            0
+        };
+        for cy in (bottom..=top).rev() {
             let Some(reference) = chunk.block_ref(section, bx, cy, bz) else {
                 continue;
             };
@@ -135,7 +146,8 @@ pub(crate) fn scan_view<'a>(
                     continue;
                 }
             }
-            if def.transparent {
+            // Only the first water block contributes biome and color.
+            if def.transparent || (def.water && under_water) {
                 continue;
             }
 
@@ -729,6 +741,38 @@ mod tests {
             })
             .collect();
         scan(chunk, &defs, table, bx, bz)
+    }
+
+    #[test]
+    fn single_state_sections_match_explicit_indices_across_views() {
+        use crate::VerticalView::*;
+        let table = table();
+        let mut sections = Vec::new();
+        for (i, name) in ["sand", "water", "water", "air", "stone", "glass", "air"]
+            .iter()
+            .enumerate()
+        {
+            sections.push(section(
+                i as i32 - 3,
+                &[state(&format!("minecraft:{name}"))],
+                |_, _, _| 0,
+            ));
+        }
+        let explicit = chunk(sections.clone());
+        for section in &mut sections {
+            section.block_data.clear();
+        }
+        let uniform = chunk(sections);
+        let defs = crate::cache::resolve_sections(&explicit, &table);
+        for y in (-50..=65).chain([i32::MIN, i32::MAX]) {
+            for view in [Surface, Below(y), Caves(y), Layer(y)] {
+                assert_eq!(
+                    scan_view(&explicit, &defs, &table, 11, 15, view),
+                    scan_view(&uniform, &defs, &table, 11, 15, view),
+                    "{view:?}"
+                );
+            }
+        }
     }
 
     #[test]

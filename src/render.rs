@@ -231,7 +231,7 @@ pub fn render_streamed_with_errors(
                 if !read(x, z, &mut raw)? {
                     return Ok(None);
                 }
-                let (_, root) = crate::nbt::read(&raw).map_err(WorldError::Nbt)?;
+                let root = crate::nbt::read_terrain(&raw).map_err(WorldError::Nbt)?;
                 let level = root.get("Level").unwrap_or(&root);
                 if level.get("sections").is_none() && level.get("Sections").is_none() {
                     return Ok(None);
