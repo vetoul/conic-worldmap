@@ -54,7 +54,7 @@ mod region;
 mod render;
 
 pub use cache::RegionCache;
-pub use chunk::{BlockState, Chunk, ChunkFormat};
+pub use chunk::{decode_block_index, BlockState, Chunk, ChunkFormat};
 pub use color::{BiomeDef, BlockDef, ColorTable, TintKind, UNKNOWN_BIOME};
 pub use column::{Column, ColumnData, ColumnInfo};
 pub use error::WorldError;
