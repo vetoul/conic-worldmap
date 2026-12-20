@@ -35,6 +35,14 @@ impl RenderRequest {
     }
 }
 
+fn chunk_coordinates(request: &RenderRequest) -> impl Iterator<Item = (i32, i32)> {
+    let x = request.center_x - request.width as i32 / 2;
+    let z = request.center_z - request.height as i32 / 2;
+    let columns = (x >> 4)..=((x + request.width as i32 - 1) >> 4);
+    let rows = (z >> 4)..=((z + request.height as i32 - 1) >> 4);
+    rows.flat_map(move |cz| columns.clone().map(move |cx| (cx, cz)))
+}
+
 /// Toggles for the renderer, mirroring MCA Selector's world settings.
 #[derive(Debug, Clone, Copy)]
 pub struct RenderOptions {
@@ -102,6 +110,7 @@ pub fn render(
         options,
         VerticalView::Surface,
         &[1],
+        chunk_coordinates(request),
         |x, z| Ok(cache.chunk_resolved(x, z, table)),
     )?
     .remove(0))
@@ -139,6 +148,29 @@ pub fn render_streamed_levels(
     options: &RenderOptions,
     view: VerticalView,
     levels: &[usize],
+    read: impl FnMut(i32, i32, &mut Vec<u8>) -> Result<bool, WorldError>,
+) -> Result<Vec<RenderResult>, WorldError> {
+    render_streamed_in_order(
+        data_version,
+        request,
+        options,
+        view,
+        levels,
+        chunk_coordinates(request),
+        read,
+    )
+}
+
+/// Render the specified chunk coordinates in storage order. Each present
+/// coordinate should occur once. Omitted chunks remain transparent. Shading
+/// runs only after all the raw height and color samples are available.
+pub fn render_streamed_in_order(
+    data_version: i32,
+    request: &RenderRequest,
+    options: &RenderOptions,
+    view: VerticalView,
+    levels: &[usize],
+    coordinates: impl IntoIterator<Item = (i32, i32)>,
     mut read: impl FnMut(i32, i32, &mut Vec<u8>) -> Result<bool, WorldError>,
 ) -> Result<Vec<RenderResult>, WorldError> {
     if levels.is_empty()
@@ -158,25 +190,33 @@ pub fn render_streamed_levels(
     let mapping = crate::mapping::embedded::load(data_version)?;
     let table = mapping.table.as_ref();
     let mut raw = Vec::new();
-    render_with(table, request, options, view, levels, |x, z| {
-        raw.clear();
-        if !read(x, z, &mut raw)? {
-            return Ok(None);
-        }
-        let (_, root) = crate::nbt::read(&raw).map_err(WorldError::Nbt)?;
-        let level = root.get("Level").unwrap_or(&root);
-        if level.get("sections").is_none() && level.get("Sections").is_none() {
-            return Ok(None);
-        }
-        let mut chunk = Chunk::parse(&root)?;
-        chunk.x = x;
-        chunk.z = z;
-        let defs = crate::cache::resolve_sections(&chunk, table);
-        Ok(Some((
-            std::sync::Arc::new(chunk),
-            std::sync::Arc::new(defs),
-        )))
-    })
+    render_with(
+        table,
+        request,
+        options,
+        view,
+        levels,
+        coordinates,
+        |x, z| {
+            raw.clear();
+            if !read(x, z, &mut raw)? {
+                return Ok(None);
+            }
+            let (_, root) = crate::nbt::read(&raw).map_err(WorldError::Nbt)?;
+            let level = root.get("Level").unwrap_or(&root);
+            if level.get("sections").is_none() && level.get("Sections").is_none() {
+                return Ok(None);
+            }
+            let mut chunk = Chunk::parse(&root)?;
+            chunk.x = x;
+            chunk.z = z;
+            let defs = crate::cache::resolve_sections(&chunk, table);
+            Ok(Some((
+                std::sync::Arc::new(chunk),
+                std::sync::Arc::new(defs),
+            )))
+        },
+    )
 }
 
 type Resolved = (std::sync::Arc<Chunk>, std::sync::Arc<Vec<Vec<BlockDef>>>);
@@ -186,6 +226,7 @@ fn render_with(
     options: &RenderOptions,
     view: VerticalView,
     levels: &[usize],
+    coordinates: impl IntoIterator<Item = (i32, i32)>,
     mut resolve: impl FnMut(i32, i32) -> Result<Option<Resolved>, WorldError>,
 ) -> Result<Vec<RenderResult>, WorldError> {
     let stride = levels[0];
@@ -205,29 +246,32 @@ fn render_with(
     let max_cx = (max_x - 1) >> 4;
     let max_cz = (max_z - 1) >> 4;
 
-    for chunk_z in min_cz..=max_cz {
-        for chunk_x in min_cx..=max_cx {
-            let Some((chunk, defs)) = resolve(chunk_x, chunk_z)? else {
-                continue;
-            };
-            if chunk.sections.is_empty() {
-                continue;
-            }
-            note_unknown_blocks(&chunk, table, &mut unknown_blocks);
-            draw_chunk(
-                &chunk,
-                &defs,
-                table,
-                options,
-                view,
-                min_x,
-                min_z,
-                w,
-                h,
-                stride,
-                &mut buffers,
-            );
+    for (chunk_x, chunk_z) in coordinates {
+        if !(min_cx..=max_cx).contains(&chunk_x) || !(min_cz..=max_cz).contains(&chunk_z) {
+            return Err(WorldError::InvalidArgument(
+                "chunk outside render request".into(),
+            ));
         }
+        let Some((chunk, defs)) = resolve(chunk_x, chunk_z)? else {
+            continue;
+        };
+        if chunk.sections.is_empty() {
+            continue;
+        }
+        note_unknown_blocks(&chunk, table, &mut unknown_blocks);
+        draw_chunk(
+            &chunk,
+            &defs,
+            table,
+            options,
+            view,
+            min_x,
+            min_z,
+            w,
+            h,
+            stride,
+            &mut buffers,
+        );
     }
 
     let unknown_blocks = unknown_blocks.into_iter().collect::<Vec<_>>();
@@ -485,6 +529,43 @@ fn blend(a: u32, b: u32, ratio: f32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streamed_coordinates_follow_storage_order_and_reject_unrelated_chunks() {
+        let request = RenderRequest::new(0, 0, 32, 32);
+        let options = RenderOptions::default();
+        let order = [(0, 0), (-1, -1), (0, -1)];
+        let mut visited = vec![];
+        let images = render_streamed_in_order(
+            3337,
+            &request,
+            &options,
+            VerticalView::Surface,
+            &[1, 16],
+            order,
+            |x, z, _| {
+                visited.push((x, z));
+                Ok(false)
+            },
+        )
+        .unwrap();
+        assert_eq!(visited, order);
+        assert_eq!(images[1].pixels, vec![0; 16]);
+        assert!(render_streamed_in_order(
+            3337,
+            &request,
+            &options,
+            VerticalView::Surface,
+            &[1],
+            [(1, 0)],
+            |_, _, _| unreachable!()
+        )
+        .is_err());
+        assert_eq!(
+            chunk_coordinates(&request).collect::<Vec<_>>(),
+            [(-1, -1), (0, -1), (-1, 0), (0, 0)]
+        );
+    }
 
     #[test]
     fn streamed_levels_validate_and_sample_before_shading() {
