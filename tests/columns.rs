@@ -96,11 +96,11 @@ fn layered_chunk() -> Vec<u8> {
         ],
     );
 
-    // 4096 entries, 2 bits each (4-entry palette), 32 per long, LSB first.
-    let mut data = vec![0i64; 128];
+    // 4096 entries, 4 bits each (minimum width), 16 per long, LSB first.
+    let mut data = vec![0i64; 256];
     let mut set = |x: usize, y: usize, z: usize, value: i64| {
         let index = y * 256 + z * 16 + x;
-        data[index / 32] |= value << ((index % 32) * 2);
+        data[index / 16] |= value << ((index % 16) * 4);
     };
     for z in 0..16 {
         for x in 0..16 {

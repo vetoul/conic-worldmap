@@ -130,6 +130,40 @@ fn long_array(tag: Option<&Nbt>) -> Vec<u64> {
     }
 }
 
+/// Decode a linear YZX index in a 4096-block section. Before 1.16, indices
+/// could straddle words. The total word count distinguishes the two layouts
+/// except when they are identical. Padded 11- and 12-bit arrays both have
+/// 820 words, so the palette length must determine the width.
+#[inline]
+pub fn decode_block_index(data: &[u64], palette_len: usize, index: usize) -> Option<usize> {
+    if index >= 4096 || !(1..=4096).contains(&palette_len) {
+        return None;
+    }
+    if data.is_empty() {
+        return (palette_len == 1).then_some(0);
+    }
+    let bits = ((usize::BITS - (palette_len - 1).leading_zeros()) as usize).max(4);
+    let value = if data.len() == bits * 64 {
+        let start = index * bits;
+        let word = start / 64;
+        let shift = start % 64;
+        let low = data[word] >> shift;
+        if shift + bits > 64 {
+            low | (data[word + 1] << (64 - shift))
+        } else {
+            low
+        }
+    } else {
+        let per_word = 64 / bits;
+        if data.len() != 4096usize.div_ceil(per_word) {
+            return None;
+        }
+        data[index / per_word] >> ((index % per_word) * bits)
+    };
+    let id = (value & ((1 << bits) - 1)) as usize;
+    (id < palette_len).then_some(id)
+}
+
 /// One 16x16x16 section (Y index in the chunk).
 #[derive(Debug, Clone)]
 pub struct Section {
@@ -216,13 +250,6 @@ impl Section {
         }
     }
 
-    /// Number of bits per block state index (0 if the section has no data,
-    /// meaning a single-entry palette).
-    fn block_bits(&self) -> usize {
-        // Java: data.length (bytes) >> 9
-        (self.block_data.len() * 8) >> 9
-    }
-
     /// Number of bits per biome index (0 = single-entry palette).
     fn biome_bits(&self) -> usize {
         // Java derives the width from the palette size; the packed array then
@@ -243,24 +270,18 @@ impl Section {
 
     /// Index into the block palette for a block at local coords.
     pub fn block_palette_index(&self, x: usize, y: usize, z: usize) -> Option<usize> {
-        if self.block_palette.is_empty() {
+        if x >= 16 || y >= 16 || z >= 16 {
             return None;
         }
-        let bits = self.block_bits();
-        if bits == 0 {
-            return Some(0);
+        // Preserve the renderer's fallback for palettes with no data array.
+        if self.block_data.is_empty() {
+            return (!self.block_palette.is_empty()).then_some(0);
         }
-        let clean = (2u64 << (bits - 1)) - 1;
-        let indexes_per_long = 64 / bits;
-        let index = y * 256 + z * 16 + x;
-        let long_index = index / indexes_per_long;
-        let start_bit = (index % indexes_per_long) * bits;
-        let value = self.block_data.get(long_index)?;
-        let palette_index = (value >> start_bit) & clean;
-        if palette_index as usize >= self.block_palette.len() {
-            return None;
-        }
-        Some(palette_index as usize)
+        decode_block_index(
+            &self.block_data,
+            self.block_palette.len(),
+            y * 256 + z * 16 + x,
+        )
     }
 
     /// Index into the biome palette for the biome at block coords (x, y, z).
@@ -539,18 +560,54 @@ fn spanned_sections(raw: Vec<Section>, y_min: i32) -> Vec<Section> {
 mod tests {
     use super::*;
 
-    fn name(n: &str) -> Nbt {
-        Nbt::Compound(vec![("Name".into(), Nbt::String(n.into()))])
+    #[test]
+    fn packed_block_indices_match_in_both_layouts() {
+        for bits in 4..=12 {
+            let mut section = Section::empty(0);
+            let len = (1 << (bits - 1)) + 1;
+            section.block_palette = vec![BlockState::from_nbt(&name("minecraft:stone")); len];
+            for padded in [false, true] {
+                let per_word = 64 / bits;
+                let words = if padded {
+                    4096usize.div_ceil(per_word)
+                } else {
+                    bits * 64
+                };
+                section.block_data = vec![0; words];
+                for i in 0..4096 {
+                    let base = if padded {
+                        (i / per_word) * 64 + (i % per_word) * bits
+                    } else {
+                        i * bits
+                    };
+                    let value = (i * 31 + 17) % len;
+                    for bit in 0..bits {
+                        let pos = base + bit;
+                        section.block_data[pos / 64] |= (((value >> bit) & 1) as u64) << (pos % 64);
+                    }
+                }
+                for i in 0..4096 {
+                    assert_eq!(
+                        section.block_palette_index(i % 16, i / 256, (i / 16) % 16),
+                        Some((i * 31 + 17) % len),
+                        "bits={bits}, padded={padded}, i={i}"
+                    );
+                }
+            }
+        }
     }
 
-    /// Packs a single palette index per long, LSB-first, big-endian bytes.
-    fn pack_block_states(index: usize, value: u64) -> Vec<u8> {
-        let longs = 4096 / 64;
-        let mut data = vec![0u8; longs * 8];
-        for (i, b) in value.to_be_bytes().iter().enumerate() {
-            data[index * 8 + i] = *b;
-        }
-        data
+    #[test]
+    fn reject_missing_words_and_out_of_range_indices() {
+        assert_eq!(decode_block_index(&[], 1, 4095), Some(0));
+        assert_eq!(decode_block_index(&[], 1, 4096), None);
+        assert_eq!(decode_block_index(&[], 2, 0), None);
+        assert_eq!(decode_block_index(&[0; 319], 17, 0), None);
+        assert_eq!(decode_block_index(&[u64::MAX; 256], 15, 0), None);
+    }
+
+    fn name(n: &str) -> Nbt {
+        Nbt::Compound(vec![("Name".into(), Nbt::String(n.into()))])
     }
 
     fn palette_section(y: i32, palette: Vec<&str>, states: Vec<u8>) -> Nbt {
@@ -585,9 +642,9 @@ mod tests {
         // that must be dropped, and an air section to test the padding.
         let sections = vec![
             palette_section(0, vec!["minecraft:stone", "minecraft:grass_block"], {
-                // block (3,2,1) -> index 531 -> long 8, bit 19 (LSB-first).
-                let mut data = pack_block_states(8, 0);
-                data[8 * 8 + 7 - (19 / 8)] |= 1 << (19 % 8);
+                // block (3,2,1) -> index 531 -> long 33, bit 12 (4 bits per block).
+                let mut data = vec![0; 256 * 8];
+                data[33 * 8 + 6] = 0x10;
                 data
             }),
             palette_section(-1, vec!["minecraft:deepslate"], Vec::new()),

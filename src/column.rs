@@ -668,19 +668,19 @@ mod tests {
         }
     }
 
-    /// Builds a 1.18+ section with a 4-entry palette (2 bits per index) and
+    /// Builds a 1.18+ section with a small palette (4 bits per index) and
     /// fills it from `block_at(x, y, z)`.
     fn section(
         y: i32,
         palette: &[BlockState],
         block_at: impl Fn(usize, usize, usize) -> u64,
     ) -> Section {
-        let mut data = vec![0u64; 128];
+        let mut data = vec![0u64; 256];
         for by in 0..16 {
             for bz in 0..16 {
                 for bx in 0..16 {
                     let index = by * 256 + bz * 16 + bx;
-                    data[index / 32] |= block_at(bx, by, bz) << ((index % 32) * 2);
+                    data[index / 16] |= block_at(bx, by, bz) << ((index % 16) * 4);
                 }
             }
         }
