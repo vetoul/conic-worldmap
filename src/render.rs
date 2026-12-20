@@ -347,14 +347,18 @@ fn shade_pass(
                 let ratio = 0.5 - 0.5 / 40.0 * depth;
                 surface[index] = blend(surface[index], floor[index], ratio);
             } else if options.shading {
-                let z_shade = if z == 0 {
+                let z_shade = if h == 1 {
+                    0.0
+                } else if z == 0 {
                     (water_h[index + w] - wh) as f32
                 } else if z == h - 1 {
                     (wh - water_h[index - w]) as f32
                 } else {
                     ((water_h[index + w] - water_h[index - w]) * 2) as f32
                 };
-                let x_shade = if x == 0 {
+                let x_shade = if w == 1 {
+                    0.0
+                } else if x == 0 {
                     (water_h[index + 1] - wh) as f32
                 } else if x == w - 1 {
                     (wh - water_h[index - 1]) as f32
@@ -395,4 +399,36 @@ fn blend(a: u32, b: u32, ratio: f32) -> u32 {
     (((ar * i_ratio + br * ratio) as u32) << 16)
         | (((ag * i_ratio + bg * ratio) as u32) << 8)
         | ((ab * i_ratio + bb * ratio) as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shade_single_axis_uses_only_available_neighbors() {
+        let options = RenderOptions {
+            altitude_shading: false,
+            ..RenderOptions::default()
+        };
+        for (width, height) in [(3, 1), (1, 3), (1, 1)] {
+            let count = width * height;
+            let heights = &[64, 65, 66][..count];
+            let mut surface = vec![0x404040; count];
+            shade_pass(
+                &mut surface,
+                &[0; 3][..count],
+                heights,
+                heights,
+                width,
+                height,
+                &options,
+            );
+            if count == 1 {
+                assert_eq!(surface, [0x404040]);
+            } else {
+                assert_eq!(surface, [0x484848, 0x606060, 0x484848]);
+            }
+        }
+    }
 }
