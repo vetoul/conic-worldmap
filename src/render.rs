@@ -171,7 +171,35 @@ pub fn render_streamed_in_order(
     view: VerticalView,
     levels: &[usize],
     coordinates: impl IntoIterator<Item = (i32, i32)>,
+    read: impl FnMut(i32, i32, &mut Vec<u8>) -> Result<bool, WorldError>,
+) -> Result<Vec<RenderResult>, WorldError> {
+    render_streamed_with_errors(
+        data_version,
+        request,
+        options,
+        view,
+        levels,
+        coordinates,
+        read,
+        |_, _, error| Err(error),
+    )
+}
+
+/// Like [`render_streamed_in_order`], with a policy for individual unreadable chunks.
+/// Called once per failed read or parse, `on_error` can report the coordinates
+/// and return `Ok(())` to leave that chunk transparent, or propagate the error.
+/// Mapping, request and coordinate errors always abort the render. Missing
+/// chunks returned as `Ok(false)` by the reader are not errors.
+#[allow(clippy::too_many_arguments)]
+pub fn render_streamed_with_errors(
+    data_version: i32,
+    request: &RenderRequest,
+    options: &RenderOptions,
+    view: VerticalView,
+    levels: &[usize],
+    coordinates: impl IntoIterator<Item = (i32, i32)>,
     mut read: impl FnMut(i32, i32, &mut Vec<u8>) -> Result<bool, WorldError>,
+    mut on_error: impl FnMut(i32, i32, WorldError) -> Result<(), WorldError>,
 ) -> Result<Vec<RenderResult>, WorldError> {
     if levels.is_empty()
         || levels.iter().any(|&level| {
@@ -198,23 +226,29 @@ pub fn render_streamed_in_order(
         levels,
         coordinates,
         |x, z| {
-            raw.clear();
-            if !read(x, z, &mut raw)? {
-                return Ok(None);
-            }
-            let (_, root) = crate::nbt::read(&raw).map_err(WorldError::Nbt)?;
-            let level = root.get("Level").unwrap_or(&root);
-            if level.get("sections").is_none() && level.get("Sections").is_none() {
-                return Ok(None);
-            }
-            let mut chunk = Chunk::parse(&root)?;
-            chunk.x = x;
-            chunk.z = z;
-            let defs = crate::cache::resolve_sections(&chunk, table);
-            Ok(Some((
-                std::sync::Arc::new(chunk),
-                std::sync::Arc::new(defs),
-            )))
+            let mut resolve = || {
+                raw.clear();
+                if !read(x, z, &mut raw)? {
+                    return Ok(None);
+                }
+                let (_, root) = crate::nbt::read(&raw).map_err(WorldError::Nbt)?;
+                let level = root.get("Level").unwrap_or(&root);
+                if level.get("sections").is_none() && level.get("Sections").is_none() {
+                    return Ok(None);
+                }
+                let mut chunk = Chunk::parse(&root)?;
+                chunk.x = x;
+                chunk.z = z;
+                let defs = crate::cache::resolve_sections(&chunk, table);
+                Ok(Some((
+                    std::sync::Arc::new(chunk),
+                    std::sync::Arc::new(defs),
+                )))
+            };
+            resolve().or_else(|err| {
+                on_error(x, z, err)?;
+                Ok(None)
+            })
         },
     )
 }
@@ -575,6 +609,72 @@ mod tests {
             chunk_coordinates(&request).collect::<Vec<_>>(),
             [(-1, -1), (0, -1), (-1, 0), (0, 0)]
         );
+    }
+
+    #[test]
+    fn chunk_errors_can_be_reported_without_hiding_adjacent_chunks() {
+        let request = RenderRequest::new(0, 0, 32, 32);
+        let order = [(0, -1), (-1, 0), (0, 0), (-1, -1)];
+        let mut visited = Vec::new();
+        let mut errors = Vec::new();
+        let images = render_streamed_with_errors(
+            3337,
+            &request,
+            &RenderOptions::default(),
+            VerticalView::Surface,
+            &[1, 16],
+            order,
+            |x, z, raw| {
+                visited.push((x, z));
+                match (x, z) {
+                    (0, -1) => Err(WorldError::Region("bad compression".into())),
+                    (-1, 0) => {
+                        raw.push(10);
+                        Ok(true)
+                    }
+                    (0, 0) => Ok(false),
+                    _ => {
+                        raw.extend([10, 0, 0, 0]);
+                        Ok(true)
+                    }
+                }
+            },
+            |x, z, err| {
+                errors.push((x, z, err));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(visited, order);
+        assert!(matches!(
+            errors.as_slice(),
+            [(0, -1, WorldError::Region(_)), (-1, 0, WorldError::Nbt(_))]
+        ));
+        assert_eq!(images[1].pixels, vec![0; 16]);
+        let strict = render_streamed_in_order(
+            3337,
+            &request,
+            &RenderOptions::default(),
+            VerticalView::Surface,
+            &[1],
+            order,
+            |_, _, raw| {
+                raw.push(10);
+                Ok(true)
+            },
+        );
+        assert!(matches!(strict, Err(WorldError::Nbt(_))));
+        let outside = render_streamed_with_errors(
+            3337,
+            &request,
+            &RenderOptions::default(),
+            VerticalView::Surface,
+            &[1],
+            [(1, 0)],
+            |_, _, _| unreachable!(),
+            |_, _, _| unreachable!(),
+        );
+        assert!(matches!(outside, Err(WorldError::InvalidArgument(_))));
     }
 
     #[test]
