@@ -130,19 +130,31 @@ fn long_array(tag: Option<&Nbt>) -> Vec<u64> {
     }
 }
 
-/// Decode a linear YZX index in a 4096-block section. Before 1.16, indices
-/// could straddle words. The total word count distinguishes the two layouts
-/// except when they are identical. Padded 11- and 12-bit arrays both have
-/// 820 words, so the palette length must determine the width.
+/// Decode a linear YZX index in a 4096-block section. Some saves retain
+/// wider indices after the palette shrinks. A compact array occupies exactly
+/// 64 words per bit. For padded arrays, each word holds floor(64 / bits)
+/// complete indices. Only 11 and 12 bits share a padded length.
 #[inline]
 pub fn decode_block_index(data: &[u64], palette_len: usize, index: usize) -> Option<usize> {
     if index >= 4096 || !(1..=4096).contains(&palette_len) {
         return None;
     }
-    if data.is_empty() {
-        return (palette_len == 1).then_some(0);
+    let bits = match data.len() {
+        0 => return (palette_len == 1).then_some(0),
+        256..=768 if data.len().is_multiple_of(64) => data.len() / 64,
+        342 => 5,
+        410 => 6,
+        456 => 7,
+        586 => 9,
+        683 => 10,
+        // Use the minimum width when it is one of the two candidates.
+        820 if palette_len > 2048 => 12,
+        820 if palette_len > 1024 => 11,
+        _ => return None,
+    };
+    if palette_len > 1 << bits {
+        return None;
     }
-    let bits = ((usize::BITS - (palette_len - 1).leading_zeros()) as usize).max(4);
     let value = if data.len() == bits * 64 {
         let start = index * bits;
         let word = start / 64;
@@ -155,9 +167,6 @@ pub fn decode_block_index(data: &[u64], palette_len: usize, index: usize) -> Opt
         }
     } else {
         let per_word = 64 / bits;
-        if data.len() != 4096usize.div_ceil(per_word) {
-            return None;
-        }
         data[index / per_word] >> ((index % per_word) * bits)
     };
     let id = (value & ((1 << bits) - 1)) as usize;
@@ -717,6 +726,50 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn retains_wider_storage_when_the_palette_shrinks() {
+        for (bits, len) in [
+            (5, 14),
+            (5, 15),
+            (5, 16),
+            (6, 31),
+            (6, 32),
+            (7, 63),
+            (8, 128),
+            (9, 255),
+            (10, 512),
+        ] {
+            for padded in [false, true] {
+                let per = 64 / bits;
+                let words = if padded {
+                    4096usize.div_ceil(per)
+                } else {
+                    bits * 64
+                };
+                let mut data = vec![0u64; words];
+                for i in 0..4096 {
+                    let start = if padded {
+                        i / per * 64 + i % per * bits
+                    } else {
+                        i * bits
+                    };
+                    let value = (i * 17 + 1) % len;
+                    for bit in 0..bits {
+                        let at = start + bit;
+                        data[at / 64] |= (((value >> bit) & 1) as u64) << (at % 64);
+                    }
+                }
+                for i in 0..4096 {
+                    assert_eq!(decode_block_index(&data, len, i), Some((i * 17 + 1) % len));
+                }
+            }
+        }
+        assert_eq!(decode_block_index(&[0; 342], 33, 0), None);
+        assert_eq!(decode_block_index(&[0; 820], 512, 0), None);
+        assert_eq!(decode_block_index(&[u64::MAX; 342], 16, 0), None);
+        assert_eq!(decode_block_index(&[0; 341], 14, 0), None);
     }
 
     #[test]
