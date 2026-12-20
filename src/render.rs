@@ -96,9 +96,15 @@ pub fn render(
     request: &RenderRequest,
     options: &RenderOptions,
 ) -> Result<RenderResult, WorldError> {
-    render_with(table, request, options, VerticalView::Surface, |x, z| {
-        Ok(cache.chunk_resolved(x, z, table))
-    })
+    Ok(render_with(
+        table,
+        request,
+        options,
+        VerticalView::Surface,
+        &[1],
+        |x, z| Ok(cache.chunk_resolved(x, z, table)),
+    )?
+    .remove(0))
 }
 
 /// Vertical sampling for streamed renders.
@@ -118,12 +124,41 @@ pub fn render_streamed(
     request: &RenderRequest,
     options: &RenderOptions,
     view: VerticalView,
-    mut read: impl FnMut(i32, i32, &mut Vec<u8>) -> Result<bool, WorldError>,
+    read: impl FnMut(i32, i32, &mut Vec<u8>) -> Result<bool, WorldError>,
 ) -> Result<RenderResult, WorldError> {
+    Ok(render_streamed_levels(data_version, request, options, view, &[1], read)?.remove(0))
+}
+
+/// Sample each requested block column once. Derive coarser grids from raw
+/// colors and heights before applying water and slope shading independently.
+/// Levels are ascending powers of two (blocks per output pixel). Column data
+/// is available only for a single level at native resolution.
+pub fn render_streamed_levels(
+    data_version: i32,
+    request: &RenderRequest,
+    options: &RenderOptions,
+    view: VerticalView,
+    levels: &[usize],
+    mut read: impl FnMut(i32, i32, &mut Vec<u8>) -> Result<bool, WorldError>,
+) -> Result<Vec<RenderResult>, WorldError> {
+    if levels.is_empty()
+        || levels.iter().any(|&level| {
+            !level.is_power_of_two()
+                || level > 32
+                || request.width as usize % level != 0
+                || request.height as usize % level != 0
+        })
+        || levels.windows(2).any(|w| w[0] >= w[1])
+        || options.columns && levels != [1]
+    {
+        return Err(WorldError::InvalidArgument(
+            "invalid render levels or column settings".into(),
+        ));
+    }
     let mapping = crate::mapping::embedded::load(data_version)?;
     let table = mapping.table.as_ref();
     let mut raw = Vec::new();
-    render_with(table, request, options, view, |x, z| {
+    render_with(table, request, options, view, levels, |x, z| {
         raw.clear();
         if !read(x, z, &mut raw)? {
             return Ok(None);
@@ -150,10 +185,12 @@ fn render_with(
     request: &RenderRequest,
     options: &RenderOptions,
     view: VerticalView,
+    levels: &[usize],
     mut resolve: impl FnMut(i32, i32) -> Result<Option<Resolved>, WorldError>,
-) -> Result<RenderResult, WorldError> {
-    let w = request.width as usize;
-    let h = request.height as usize;
+) -> Result<Vec<RenderResult>, WorldError> {
+    let stride = levels[0];
+    let w = request.width as usize / stride;
+    let h = request.height as usize / stride;
 
     let min_x = request.center_x - (request.width as i32) / 2;
     let min_z = request.center_z - (request.height as i32) / 2;
@@ -187,13 +224,38 @@ fn render_with(
                 min_z,
                 w,
                 h,
+                stride,
                 &mut buffers,
             );
         }
     }
 
-    buffers.shade(w, h, options);
+    let unknown_blocks = unknown_blocks.into_iter().collect::<Vec<_>>();
+    let mut images = Vec::with_capacity(levels.len());
+    for &level in levels[1..].iter().rev() {
+        let factor = level / stride;
+        let small = buffers.sample(w, h, factor);
+        images.push(finish(
+            small,
+            w / factor,
+            h / factor,
+            options,
+            unknown_blocks.clone(),
+        ));
+    }
+    images.push(finish(buffers, w, h, options, unknown_blocks));
+    images.reverse();
+    Ok(images)
+}
 
+fn finish(
+    mut buffers: Buffers,
+    w: usize,
+    h: usize,
+    options: &RenderOptions,
+    unknown_blocks: Vec<String>,
+) -> RenderResult {
+    buffers.shade(w, h, options);
     let mut pixels = Vec::with_capacity(w * h * 4);
     for color in buffers.surface {
         if color == 0 {
@@ -206,13 +268,13 @@ fn render_with(
         }
     }
 
-    Ok(RenderResult {
+    RenderResult {
         pixels,
         width: w,
         height: h,
-        unknown_blocks: unknown_blocks.into_iter().collect(),
+        unknown_blocks,
         columns: buffers.columns,
-    })
+    }
 }
 
 /// The buffers a render accumulates into: one entry per pixel, row-major.
@@ -238,6 +300,22 @@ impl Buffers {
             water_y: vec![0i32; w * h],
             columns: columns.then(|| ColumnData::new(min_x, min_z, w, h)),
         }
+    }
+
+    fn sample(&self, w: usize, h: usize, step: usize) -> Self {
+        let mut next = Self::new(w / step, h / step, 0, 0, false);
+        let mut j = 0;
+        for z in (0..h).step_by(step) {
+            for x in (0..w).step_by(step) {
+                let i = z * w + x;
+                next.surface[j] = self.surface[i];
+                next.floor[j] = self.floor[i];
+                next.terrain_y[j] = self.terrain_y[i];
+                next.water_y[j] = self.water_y[i];
+                j += 1;
+            }
+        }
+        next
     }
 
     fn shade(&mut self, w: usize, h: usize, options: &RenderOptions) {
@@ -280,19 +358,22 @@ fn draw_chunk(
     min_z: i32,
     w: usize,
     h: usize,
+    stride: usize,
     buffers: &mut Buffers,
 ) {
     let px0 = chunk.x * 16 - min_x;
     let pz0 = chunk.z * 16 - min_z;
 
-    for bz in 0..16u32 {
-        let pz = pz0 + bz as i32;
+    let top = (-pz0).rem_euclid(stride as i32);
+    let left = (-px0).rem_euclid(stride as i32);
+    let start_z = (pz0 + top) / stride as i32;
+    let start_x = (px0 + left) / stride as i32;
+    for (pz, bz) in (start_z..).zip((top..16).step_by(stride)) {
         if pz < 0 || pz >= h as i32 {
             continue;
         }
         let z = pz as usize;
-        for bx in 0..16u32 {
-            let px = px0 + bx as i32;
+        for (px, bx) in (start_x..).zip((left..16).step_by(stride)) {
             if px < 0 || px >= w as i32 {
                 continue;
             }
@@ -404,6 +485,39 @@ fn blend(a: u32, b: u32, ratio: f32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streamed_levels_validate_and_sample_before_shading() {
+        let request = RenderRequest::new(1, -1, 64, 32);
+        let options = RenderOptions::default();
+        let render = |levels: &[usize]| {
+            render_streamed_levels(
+                3337,
+                &request,
+                &options,
+                VerticalView::Surface,
+                levels,
+                |_, _, _| Ok(false),
+            )
+        };
+        for bad in [&[][..], &[0], &[1, 3], &[2, 1], &[2, 2], &[64]] {
+            assert!(render(bad).is_err());
+        }
+        let levels = render(&[2, 4, 16, 32]).unwrap();
+        assert_eq!(
+            levels
+                .iter()
+                .map(|l| (l.width, l.height))
+                .collect::<Vec<_>>(),
+            [(32, 16), (16, 8), (4, 2), (2, 1)]
+        );
+        let mut fine = Buffers::new(4, 2, 0, 0, false);
+        fine.surface.fill(0x404040);
+        fine.water_y = vec![64, 50, 65, 50, 64, 50, 65, 50];
+        fine.terrain_y = fine.water_y.clone();
+        let image = finish(fine.sample(4, 2, 2), 2, 1, &options, Vec::new());
+        assert_eq!(image.pixels, [72, 72, 72, 255, 72, 72, 72, 255]);
+    }
 
     #[test]
     fn shade_single_axis_uses_only_available_neighbors() {
