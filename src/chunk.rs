@@ -363,6 +363,15 @@ impl Chunk {
             .and_then(|n| n.as_i32())
             .ok_or_else(|| WorldError::Nbt("chunk missing yPos".to_string()))?;
 
+        if !(-2048..=2048).contains(&y_min)
+            || sections.iter().any(|s| {
+                s.get("Y")
+                    .and_then(|n| n.as_i32())
+                    .is_some_and(|y| !(-2048..=2048).contains(&y))
+            })
+        {
+            return Err(WorldError::Nbt("section Y outside supported range".into()));
+        }
         let mut raw: Vec<Section> = sections
             .iter()
             .map(Section::from_nbt)

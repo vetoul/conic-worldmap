@@ -96,6 +96,62 @@ pub fn render(
     request: &RenderRequest,
     options: &RenderOptions,
 ) -> Result<RenderResult, WorldError> {
+    render_with(table, request, options, VerticalView::Surface, |x, z| {
+        Ok(cache.chunk_resolved(x, z, table))
+    })
+}
+
+/// Vertical sampling for streamed renders.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum VerticalView {
+    #[default]
+    Surface,
+    Below(i32),
+    Layer(i32),
+    Caves(i32),
+}
+
+/// Render directly from an open region without inserting chunks in another LRU.
+/// Fill the reused buffer with named NBT and return true for each present chunk.
+pub fn render_streamed(
+    data_version: i32,
+    request: &RenderRequest,
+    options: &RenderOptions,
+    view: VerticalView,
+    mut read: impl FnMut(i32, i32, &mut Vec<u8>) -> Result<bool, WorldError>,
+) -> Result<RenderResult, WorldError> {
+    let mapping = crate::mapping::embedded::load(data_version)?;
+    let table = mapping.table.as_ref();
+    let mut raw = Vec::new();
+    render_with(table, request, options, view, |x, z| {
+        raw.clear();
+        if !read(x, z, &mut raw)? {
+            return Ok(None);
+        }
+        let (_, root) = crate::nbt::read(&raw).map_err(WorldError::Nbt)?;
+        let level = root.get("Level").unwrap_or(&root);
+        if level.get("sections").is_none() && level.get("Sections").is_none() {
+            return Ok(None);
+        }
+        let mut chunk = Chunk::parse(&root)?;
+        chunk.x = x;
+        chunk.z = z;
+        let defs = crate::cache::resolve_sections(&chunk, table);
+        Ok(Some((
+            std::sync::Arc::new(chunk),
+            std::sync::Arc::new(defs),
+        )))
+    })
+}
+
+type Resolved = (std::sync::Arc<Chunk>, std::sync::Arc<Vec<Vec<BlockDef>>>);
+fn render_with(
+    table: &ColorTable,
+    request: &RenderRequest,
+    options: &RenderOptions,
+    view: VerticalView,
+    mut resolve: impl FnMut(i32, i32) -> Result<Option<Resolved>, WorldError>,
+) -> Result<RenderResult, WorldError> {
     let w = request.width as usize;
     let h = request.height as usize;
 
@@ -114,7 +170,7 @@ pub fn render(
 
     for chunk_z in min_cz..=max_cz {
         for chunk_x in min_cx..=max_cx {
-            let Some((chunk, defs)) = cache.chunk_resolved(chunk_x, chunk_z, table) else {
+            let Some((chunk, defs)) = resolve(chunk_x, chunk_z)? else {
                 continue;
             };
             if chunk.sections.is_empty() {
@@ -126,6 +182,7 @@ pub fn render(
                 &defs,
                 table,
                 options,
+                view,
                 min_x,
                 min_z,
                 w,
@@ -218,6 +275,7 @@ fn draw_chunk(
     defs: &[Vec<BlockDef>],
     table: &ColorTable,
     options: &RenderOptions,
+    view: VerticalView,
     min_x: i32,
     min_z: i32,
     w: usize,
@@ -239,7 +297,7 @@ fn draw_chunk(
                 continue;
             }
             let index = z * w + px as usize;
-            let scanned = column::scan(chunk, defs, table, bx as usize, bz as usize);
+            let scanned = column::scan_view(chunk, defs, table, bx as usize, bz as usize, view);
 
             // Without water rendering the map shows the surface block's own
             // color (water blocks are not transparent, so they keep theirs).

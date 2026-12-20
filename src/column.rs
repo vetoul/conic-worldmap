@@ -78,6 +78,20 @@ pub(crate) fn scan<'a>(
     bx: usize,
     bz: usize,
 ) -> ScannedColumn<'a> {
+    scan_view(chunk, defs, table, bx, bz, crate::VerticalView::Surface)
+}
+
+pub(crate) fn scan_view<'a>(
+    chunk: &'a Chunk,
+    defs: &[Vec<BlockDef>],
+    table: &ColorTable,
+    bx: usize,
+    bz: usize,
+    view: crate::VerticalView,
+) -> ScannedColumn<'a> {
+    use crate::VerticalView;
+    let mut roof = false;
+    let mut gap = false;
     let mut out = ScannedColumn::default();
     // Mirrors the renderer's `water_depth` flag: set once a water block has
     // been seen, so the surface color is taken from the first water block.
@@ -90,6 +104,12 @@ pub(crate) fn scan<'a>(
         let section_defs = defs.get(section_index).map(Vec::as_slice).unwrap_or(&[]);
 
         for cy in (0..16usize).rev() {
+            let height = section.y * 16 + cy as i32;
+            match view {
+                VerticalView::Below(max) | VerticalView::Caves(max) if height > max => continue,
+                VerticalView::Layer(y) if height != y => continue,
+                _ => {}
+            }
             let Some(reference) = chunk.block_ref(section, bx, cy, bz) else {
                 continue;
             };
@@ -104,6 +124,16 @@ pub(crate) fn scan<'a>(
 
             if out.top_y.is_none() && !is_air(reference) {
                 out.top_y = Some(y);
+            }
+            if matches!(view, VerticalView::Caves(_)) {
+                if def.transparent || def.foliage {
+                    gap |= roof;
+                    continue;
+                }
+                roof = true;
+                if !gap {
+                    continue;
+                }
             }
             if def.transparent {
                 continue;

@@ -222,7 +222,7 @@ fn load_chunk(region_dir: &Path, chunk_x: i32, chunk_z: i32) -> Option<Arc<Chunk
 }
 
 /// Pre-resolves every block palette entry of a chunk into a [`BlockDef`].
-fn resolve_sections(chunk: &Chunk, table: &ColorTable) -> Vec<Vec<BlockDef>> {
+pub(crate) fn resolve_sections(chunk: &Chunk, table: &ColorTable) -> Vec<Vec<BlockDef>> {
     chunk
         .sections
         .iter()

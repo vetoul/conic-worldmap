@@ -59,7 +59,10 @@ pub use color::{BiomeDef, BlockDef, ColorTable, TintKind, UNKNOWN_BIOME};
 pub use column::{Column, ColumnData, ColumnInfo};
 pub use error::WorldError;
 pub use level::LevelInfo;
-pub use render::{RenderOptions, RenderRequest, RenderResult, UNPARSED_PALETTE_ENTRY};
+pub use render::{
+    render_streamed, RenderOptions, RenderRequest, RenderResult, VerticalView,
+    UNPARSED_PALETTE_ENTRY,
+};
 
 /// The oldest world `DataVersion` this build was checked against: Minecraft
 /// 1.9, where sections replaced the chunk-wide block array.

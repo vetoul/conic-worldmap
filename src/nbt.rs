@@ -117,6 +117,7 @@ mod tag_id {
 #[derive(Debug)]
 enum ParseError {
     UnexpectedEnd,
+    TooDeep,
     InvalidString { msg: String },
     InvalidTagId(u8),
 }
@@ -124,6 +125,7 @@ enum ParseError {
 impl ParseError {
     fn describe(&self) -> String {
         match self {
+            ParseError::TooDeep => "NBT nesting limit exceeded".into(),
             ParseError::UnexpectedEnd => "unexpected end of NBT data".to_string(),
             ParseError::InvalidString { msg } => format!("invalid string in NBT: {msg}"),
             ParseError::InvalidTagId(id) => format!("unknown NBT tag id {id}"),
@@ -135,11 +137,16 @@ impl ParseError {
 struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
+    depth: u16,
 }
 
 impl<'a> Reader<'a> {
     fn new(data: &'a [u8]) -> Self {
-        Reader { data, pos: 0 }
+        Reader {
+            data,
+            pos: 0,
+            depth: 0,
+        }
     }
 
     fn remaining(&self) -> usize {
@@ -228,7 +235,11 @@ impl<'a> Reader<'a> {
     }
 
     fn read_value(&mut self, id: u8) -> Result<Nbt, ParseError> {
-        match id {
+        if self.depth >= 128 {
+            return Err(ParseError::TooDeep);
+        }
+        self.depth += 1;
+        let value = match id {
             tag_id::BYTE => Ok(Nbt::Byte(self.read_i8()?)),
             tag_id::SHORT => Ok(Nbt::Short(self.read_i16()?)),
             tag_id::INT => Ok(Nbt::Int(self.read_i32()?)),
@@ -244,6 +255,9 @@ impl<'a> Reader<'a> {
             tag_id::COMPOUND => self.read_compound(),
             tag_id::INT_ARRAY => {
                 let len = self.read_u32()? as usize;
+                if len > self.remaining() / 4 {
+                    return Err(ParseError::UnexpectedEnd);
+                }
                 let mut out = Vec::with_capacity(len);
                 for _ in 0..len {
                     out.push(self.read_i32()?);
@@ -252,6 +266,9 @@ impl<'a> Reader<'a> {
             }
             tag_id::LONG_ARRAY => {
                 let len = self.read_u32()? as usize;
+                if len > self.remaining() / 4 {
+                    return Err(ParseError::UnexpectedEnd);
+                }
                 let mut out = Vec::with_capacity(len);
                 for _ in 0..len {
                     out.push(self.read_i64()?);
@@ -259,7 +276,9 @@ impl<'a> Reader<'a> {
                 Ok(Nbt::LongArray(out))
             }
             other => Err(ParseError::InvalidTagId(other)),
-        }
+        };
+        self.depth -= 1;
+        value
     }
 
     fn read_list(&mut self) -> Result<Nbt, ParseError> {
@@ -269,6 +288,9 @@ impl<'a> Reader<'a> {
             return Ok(Nbt::List(Vec::new()));
         }
         // Homogeneous lists without compounds can be read element by element.
+        if len > self.remaining() || len > 1_048_576 {
+            return Err(ParseError::UnexpectedEnd);
+        }
         let mut items = Vec::with_capacity(len);
         for _ in 0..len {
             if element_id == tag_id::COMPOUND {
