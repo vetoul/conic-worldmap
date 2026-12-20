@@ -23,6 +23,7 @@ exclude = ["data/", "tools/"]
 members = ["tools/mapping-gen"]
 
 [dependencies]
+cesu8 = "1.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 flate2 = "1"

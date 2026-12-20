@@ -210,7 +210,10 @@ impl<'a> Reader<'a> {
     fn read_string(&mut self) -> Result<String, ParseError> {
         let len = self.read_u16()? as usize;
         let bytes = self.read_bytes(len)?;
-        String::from_utf8(bytes.to_vec())
+        // Java's DataOutput.writeUTF uses modified UTF-8 for NUL and
+        // supplementary characters. Ordinary UTF-8 stays on the fast path.
+        cesu8::from_java_cesu8(bytes)
+            .map(|text| text.into_owned())
             .map_err(|e| ParseError::InvalidString { msg: e.to_string() })
     }
 
@@ -331,6 +334,30 @@ pub fn read(data: &[u8]) -> Result<(String, Nbt), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_java_modified_utf8_in_names_and_string_tags() {
+        // DataOutputStream.writeUTF encodes NUL as two bytes and each
+        // surrogate of a supplementary character as three bytes.
+        let bytes = [
+            10, 0, 2, 0xc0, 0x80, 8, 0, 6, 0xed, 0xa0, 0xbd, 0xed, 0xb8, 0x80, 0, 9, b'a', 0xc0,
+            0x80, 0xed, 0xa0, 0xbd, 0xed, 0xb8, 0x80, 0,
+        ];
+        let (name, root) = read(&bytes).unwrap();
+        assert_eq!(name, "\0");
+        assert_eq!(
+            root.get("\u{1f600}").and_then(Nbt::as_str),
+            Some("a\0\u{1f600}")
+        );
+    }
+
+    #[test]
+    fn accepts_standard_utf8_and_rejects_invalid_string_bytes() {
+        let (name, _) = read(&[10, 0, 4, 0xf0, 0x9f, 0x98, 0x80, 0]).unwrap();
+        assert_eq!(name, "\u{1f600}");
+        assert!(read(&[10, 0, 1, 0xc0, 0]).is_err());
+        assert!(read(&[10, 0, 3, 0xed, 0xa0, 0xbd, 0]).is_err());
+    }
 
     #[test]
     fn roundtrip_read_simple() {
