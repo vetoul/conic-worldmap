@@ -272,7 +272,17 @@ fn render_with(
     let max_x = min_x + request.width as i32;
     let max_z = min_z + request.height as i32;
 
-    let mut buffers = Buffers::new(w, h, min_x, min_z, options.columns);
+    // A single layer has no depth. Caves use the selected block's own
+    // altitude directly, without sampling neighbors or the water floor.
+    let options = &match view {
+        VerticalView::Layer(_) | VerticalView::Caves(_) => RenderOptions {
+            water: false,
+            shading: false,
+            ..*options
+        },
+        _ => *options,
+    };
+    let mut buffers = Buffers::new(w, h, min_x, min_z, options);
     let mut unknown_blocks = BTreeSet::new();
 
     let min_cx = min_x >> 4;
@@ -312,7 +322,7 @@ fn render_with(
     let mut images = Vec::with_capacity(levels.len());
     for &level in levels[1..].iter().rev() {
         let factor = level / stride;
-        let small = buffers.sample(w, h, factor);
+        let small = buffers.sample(w, h, factor, options);
         images.push(finish(
             small,
             w / factor,
@@ -359,33 +369,52 @@ struct Buffers {
     floor: Vec<u32>,
     /// Terrain height per column, used by the water/shade pass.
     terrain_y: Vec<i32>,
-    /// Water surface height per column, used by the water/shade pass.
+    /// Height of the visible surface for slope and altitude shading.
     water_y: Vec<i32>,
     /// Per-column data of the same grid, only when requested.
     columns: Option<ColumnData>,
 }
 
 impl Buffers {
-    fn new(w: usize, h: usize, min_x: i32, min_z: i32, columns: bool) -> Buffers {
+    fn new(w: usize, h: usize, min_x: i32, min_z: i32, options: &RenderOptions) -> Buffers {
+        let water_pixels = if options.water { w * h } else { 0 };
+        let heights = if options.water || options.shading {
+            w * h
+        } else {
+            0
+        };
         Buffers {
             surface: vec![0u32; w * h],
-            floor: vec![0u32; w * h],
-            terrain_y: vec![0i32; w * h],
-            water_y: vec![0i32; w * h],
-            columns: columns.then(|| ColumnData::new(min_x, min_z, w, h)),
+            floor: vec![0u32; water_pixels],
+            terrain_y: vec![0i32; water_pixels],
+            water_y: vec![0i32; heights],
+            columns: options.columns.then(|| ColumnData::new(min_x, min_z, w, h)),
         }
     }
 
-    fn sample(&self, w: usize, h: usize, step: usize) -> Self {
-        let mut next = Self::new(w / step, h / step, 0, 0, false);
+    fn sample(&self, w: usize, h: usize, step: usize, options: &RenderOptions) -> Self {
+        let mut next = Self::new(
+            w / step,
+            h / step,
+            0,
+            0,
+            &RenderOptions {
+                columns: false,
+                ..*options
+            },
+        );
         let mut j = 0;
         for z in (0..h).step_by(step) {
             for x in (0..w).step_by(step) {
                 let i = z * w + x;
                 next.surface[j] = self.surface[i];
-                next.floor[j] = self.floor[i];
-                next.terrain_y[j] = self.terrain_y[i];
-                next.water_y[j] = self.water_y[i];
+                if options.water {
+                    next.floor[j] = self.floor[i];
+                    next.terrain_y[j] = self.terrain_y[i];
+                }
+                if options.water || options.shading {
+                    next.water_y[j] = self.water_y[i];
+                }
                 j += 1;
             }
         }
@@ -396,7 +425,11 @@ impl Buffers {
         shade_pass(
             &mut self.surface,
             &self.floor,
-            &self.terrain_y,
+            if options.water {
+                &self.terrain_y
+            } else {
+                &self.water_y
+            },
             &self.water_y,
             w,
             h,
@@ -454,19 +487,21 @@ fn draw_chunk(
             let index = z * w + px as usize;
             let scanned = column::scan_view(chunk, defs, table, bx as usize, bz as usize, view);
 
-            // Without water rendering the map shows the surface block's own
-            // color (water blocks are not transparent, so they keep theirs).
-            buffers.surface[index] = if scanned.surface_y.is_none() {
-                0
-            } else if options.water {
-                OPAQUE | scanned.surface_color
-            } else {
-                OPAQUE | scanned.block_color
-            };
-            if options.water {
-                buffers.floor[index] = scanned.floor_color;
-                buffers.water_y[index] = scanned.water_y;
-                buffers.terrain_y[index] = scanned.terrain_y;
+            if let Some(y) = scanned.surface_y {
+                buffers.surface[index] = OPAQUE
+                    | if options.water {
+                        buffers.floor[index] = scanned.floor_color;
+                        buffers.water_y[index] = scanned.water_y;
+                        buffers.terrain_y[index] = scanned.terrain_y;
+                        scanned.surface_color
+                    } else if matches!(view, VerticalView::Caves(_)) {
+                        shade_color(scanned.block_color, (y / 4).clamp(-50, 50) * 4)
+                    } else {
+                        if options.shading {
+                            buffers.water_y[index] = y;
+                        }
+                        scanned.block_color
+                    };
             }
             if let Some(columns) = buffers.columns.as_mut() {
                 columns.set(index, &scanned);
@@ -486,7 +521,7 @@ fn shade_pass(
     h: usize,
     options: &RenderOptions,
 ) {
-    if !options.water {
+    if !options.water && !options.shading {
         return;
     }
     for z in 0..h {
@@ -564,7 +599,7 @@ mod tests {
 
     #[test]
     fn black_pixels_stay_opaque_beside_empty_columns() {
-        let mut buffers = Buffers::new(2, 2, 0, 0, false);
+        let mut buffers = Buffers::new(2, 2, 0, 0, &RenderOptions::default());
         // A shadow clamped to black, an empty column, a blend rounded down
         // to black, and a black surface at sea level on flat terrain.
         buffers.surface = vec![OPAQUE | 0x010101, 0, OPAQUE | 0x010101, OPAQUE];
@@ -702,12 +737,36 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(32, 16), (16, 8), (4, 2), (2, 1)]
         );
-        let mut fine = Buffers::new(4, 2, 0, 0, false);
+        let mut fine = Buffers::new(4, 2, 0, 0, &options);
         fine.surface.fill(OPAQUE | 0x404040);
         fine.water_y = vec![64, 50, 65, 50, 64, 50, 65, 50];
         fine.terrain_y = fine.water_y.clone();
-        let image = finish(fine.sample(4, 2, 2), 2, 1, &options, Vec::new());
+        let image = finish(fine.sample(4, 2, 2, &options), 2, 1, &options, Vec::new());
         assert_eq!(image.pixels, [72, 72, 72, 255, 72, 72, 72, 255]);
+    }
+
+    #[test]
+    fn opaque_water_keeps_slope_shading_without_allocating_floor_data() {
+        for shading in [true, false] {
+            let options = RenderOptions {
+                water: false,
+                shading,
+                altitude_shading: false,
+                columns: false,
+            };
+            let mut grid = Buffers::new(4, 2, 0, 0, &options);
+            assert!(grid.floor.is_empty() && grid.terrain_y.is_empty());
+            grid.surface.fill(OPAQUE | 0x404040);
+            if shading {
+                grid.water_y[2] = 1;
+            } else {
+                assert!(grid.water_y.is_empty());
+            }
+            let mut small = grid.sample(4, 2, 2, &options);
+            small.shade(2, 1, &options);
+            let expected = if shading { 0x484848 } else { 0x404040 };
+            assert_eq!(small.surface, [OPAQUE | expected; 2]);
+        }
     }
 
     #[test]
