@@ -145,8 +145,8 @@ pub fn render_streamed_levels(
         || levels.iter().any(|&level| {
             !level.is_power_of_two()
                 || level > 32
-                || request.width as usize % level != 0
-                || request.height as usize % level != 0
+                || !(request.width as usize).is_multiple_of(level)
+                || !(request.height as usize).is_multiple_of(level)
         })
         || levels.windows(2).any(|w| w[0] >= w[1])
         || options.columns && levels != [1]

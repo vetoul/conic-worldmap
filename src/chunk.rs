@@ -37,17 +37,17 @@ pub enum LegacyBiomes {
     /// (256 entries).
     Columns(Vec<u8>),
     /// 1.15-1.17: one biome per 4x4x4 cell over the chunk, index
-    /// `(y>>2)*16 + (z>>2)*4 + (x>>2)` (1024 entries).
+    /// `(y>>2)*16 + (z>>2)*4 + (x>>2)` relative to the dimension bottom.
     Grid(Vec<i32>),
 }
 
 impl LegacyBiomes {
-    /// Biome id for a block at local `(x, z)` and absolute height `y_abs`.
+    /// Biome id for a block at local `(x, z)` and height above the dimension bottom.
     pub fn biome_id(&self, x: usize, z: usize, y_abs: i32) -> u8 {
         match self {
             LegacyBiomes::Columns(cols) => cols.get(z * 16 + x).copied().unwrap_or(0),
             LegacyBiomes::Grid(grid) => {
-                let y = y_abs.clamp(0, 255) as usize >> 2;
+                let y = (y_abs.max(0) as usize >> 2).min((grid.len() / 16).saturating_sub(1));
                 let idx = y * 16 + ((z >> 2) & 0x3) * 4 + ((x >> 2) & 0x3);
                 grid.get(idx).map(|&v| v.clamp(0, 255) as u8).unwrap_or(0)
             }
@@ -427,22 +427,40 @@ impl Chunk {
             ChunkFormat::Palette
         };
 
-        // Old worlds span y = 0..255; negative-Y sections (1.17 cave data)
-        // are ignored, matching MCA Selector's 20w17a renderer.
+        let legacy_biomes =
+            legacy_biomes_from(level, root.get("DataVersion").and_then(Nbt::as_i32));
         let mut raw: Vec<Section> = sections
             .iter()
             .map(Section::from_nbt)
-            .filter(|s| s.y >= 0 && s.y <= 15)
+            .filter(|s| i8::try_from(s.y).is_ok())
             .collect();
         raw.sort_by_key(|s| s.y);
+        let (y_min, layers) = match &legacy_biomes {
+            Some(LegacyBiomes::Grid(grid))
+                if grid.len().is_multiple_of(64) && (64..=64 * 256).contains(&grid.len()) =>
+            {
+                let layers = grid.len() / 64;
+                let base = match layers {
+                    16 if level.get("yPos").is_none() => 0,
+                    _ => custom_grid_base(level, &raw, layers)
+                        .or_else(|| (layers == 24 && level.get("yPos").is_none()).then_some(-4))
+                        .ok_or_else(|| {
+                            WorldError::Nbt("cannot identify custom biome grid origin".into())
+                        })?,
+                };
+                (base, layers as i32)
+            }
+            _ => (0, 16),
+        };
+        raw.retain(|s| (y_min..y_min + layers).contains(&s.y));
 
         Ok(Chunk {
             x,
             z,
-            y_min: 0,
-            sections: spanned_sections(raw, 0),
+            y_min,
+            sections: spanned_sections(raw, y_min),
             format,
-            legacy_biomes: legacy_biomes_from(level),
+            legacy_biomes,
         })
     }
 
@@ -495,9 +513,9 @@ impl Chunk {
                 .get(index)
                 .map(|name| BiomeRef::Palette(name.as_str()));
         }
-        self.legacy_biomes
-            .as_ref()
-            .map(|biomes| BiomeRef::LegacyId(biomes.biome_id(x, z, y_abs)))
+        self.legacy_biomes.as_ref().map(|biomes| {
+            BiomeRef::LegacyId(biomes.biome_id(x, z, y_abs.saturating_sub(self.y_min * 16)))
+        })
     }
 }
 
@@ -517,19 +535,94 @@ fn chunk_coords(root: &Nbt, level: Option<&Nbt>) -> Result<(i32, i32), WorldErro
     Ok((x, z))
 }
 
+/// Recover the bottom section of a custom 1.17 dimension without yPos.
+/// The biome grid fixes the heightmap width. Every stored WORLD_SURFACE
+/// column must agree with the absolute Y of its highest non-air block.
+/// Empty columns contain zero and cannot, by themselves, pin the origin.
+pub fn infer_grid_base(layers: usize, surface: &[i64], tops: &[Option<i32>; 256]) -> Option<i32> {
+    if !(1..=256).contains(&layers) {
+        return None;
+    }
+    let height = layers * 16;
+    let bits = (usize::BITS - height.leading_zeros()) as usize;
+    let per_word = 64 / bits;
+    if surface.len() != 256usize.div_ceil(per_word) {
+        return None;
+    }
+    let mut base = None;
+    for (i, top) in tops.iter().enumerate() {
+        let value =
+            ((surface[i / per_word] as u64 >> (bits * (i % per_word))) & ((1 << bits) - 1)) as i32;
+        match top {
+            None if value == 0 => continue,
+            Some(y) if value > 0 && value <= height as i32 => {
+                let origin = y.checked_add(1)?.checked_sub(value)?;
+                let section = origin >> 4;
+                if origin % 16 != 0
+                    || section < -128
+                    || section + layers as i32 > 128
+                    || base.is_some_and(|previous| previous != section)
+                {
+                    return None;
+                }
+                base = Some(section);
+            }
+            _ => return None,
+        }
+    }
+    base
+}
+
+fn custom_grid_base(level: &Nbt, sections: &[Section], layers: usize) -> Option<i32> {
+    if let Some(y) = level.get("yPos") {
+        return y
+            .as_i32()
+            .filter(|&v| (-128..=128 - layers as i32).contains(&v));
+    }
+    let surface = level
+        .get("Heightmaps")?
+        .get("WORLD_SURFACE")?
+        .as_long_array()?;
+    let mut tops = [None; 256];
+    for s in sections
+        .iter()
+        .rev()
+        .filter(|s| !s.block_palette.is_empty())
+    {
+        for (i, top) in tops.iter_mut().enumerate() {
+            if top.is_some() {
+                continue;
+            }
+            for row in (0..16).rev() {
+                let id = s.block_palette_index(i % 16, row, i / 16)?;
+                if !matches!(
+                    s.block_palette.get(id)?.name.as_str(),
+                    "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+                ) {
+                    *top = Some(s.y * 16 + row as i32);
+                    break;
+                }
+            }
+        }
+    }
+    infer_grid_base(layers, surface, &tops)
+}
+
 /// Reads the chunk-level biome storage, translating 1.15+ byte-encoded ints.
-fn legacy_biomes_from(level: &Nbt) -> Option<LegacyBiomes> {
+fn legacy_biomes_from(level: &Nbt, version: Option<i32>) -> Option<LegacyBiomes> {
     // 1.13 and 1.14 use one integer per X/Z column. Only the later
     // 4x4x4 biome grids have a vertical component.
-    fn integers(ids: impl ExactSizeIterator<Item = i32>) -> LegacyBiomes {
-        if ids.len() == 256 {
+    fn integers(ids: impl ExactSizeIterator<Item = i32>, version: Option<i32>) -> LegacyBiomes {
+        if ids.len() == 256 && version.is_none_or(|v| v < 2203) {
             LegacyBiomes::Columns(ids.map(|id| u8::try_from(id).unwrap_or(0)).collect())
         } else {
             LegacyBiomes::Grid(ids.collect())
         }
     }
     match level.get("Biomes") {
-        Some(Nbt::IntArray(ints)) if !ints.is_empty() => Some(integers(ints.iter().copied())),
+        Some(Nbt::IntArray(ints)) if !ints.is_empty() => {
+            Some(integers(ints.iter().copied(), version))
+        }
         Some(Nbt::ByteArray(bytes)) if bytes.len() >= 1024 => Some(integers(
             bytes
                 .as_chunks::<4>()
@@ -537,6 +630,7 @@ fn legacy_biomes_from(level: &Nbt) -> Option<LegacyBiomes> {
                 .iter()
                 .copied()
                 .map(i32::from_be_bytes),
+            version,
         )),
         Some(Nbt::ByteArray(bytes)) => Some(LegacyBiomes::Columns(bytes.clone())),
         _ => None,
@@ -642,6 +736,61 @@ mod tests {
                 ]),
             ),
         ])
+    }
+
+    #[test]
+    fn tall_legacy_grid_matches_surface_and_samples_relative_to_its_origin() {
+        let mut grid = vec![0; 40 * 64];
+        grid[0] = 19;
+        grid[39 * 64 + 63] = 4;
+        let mut words = vec![0_i64; 43];
+        for i in 0..256 {
+            words[i / 6] |= 640_i64 << (i % 6 * 10);
+        }
+        let mut root = level_root(
+            0,
+            0,
+            vec![
+                palette_section(-8, vec!["minecraft:stone"], vec![]),
+                palette_section(31, vec!["minecraft:grass_block"], vec![]),
+            ],
+            Nbt::IntArray(grid),
+        );
+        let Nbt::Compound(ref mut data) = root else {
+            unreachable!()
+        };
+        let (_, Nbt::Compound(level)) = &mut data[2] else {
+            unreachable!()
+        };
+        level.push((
+            "Heightmaps".into(),
+            Nbt::Compound(vec![(
+                "WORLD_SURFACE".into(),
+                Nbt::LongArray(words.clone()),
+            )]),
+        ));
+        let chunk = Chunk::parse(&root).unwrap();
+        assert_eq!(chunk.y_min, -8);
+        assert_eq!(chunk.top_y(), 512);
+        assert!(matches!(
+            chunk.biome_ref(&chunk.sections[0], 0, 0, 0, -128),
+            Some(BiomeRef::LegacyId(19))
+        ));
+        assert!(matches!(
+            chunk.biome_ref(&chunk.sections[39], 15, 15, 15, 511),
+            Some(BiomeRef::LegacyId(4))
+        ));
+        let mut tops = [Some(511); 256];
+        assert_eq!(infer_grid_base(40, &words, &tops), Some(-8));
+        tops[16] = Some(495);
+        assert_eq!(infer_grid_base(40, &words, &tops), None);
+        tops[16] = None;
+        assert_eq!(infer_grid_base(40, &words, &tops), None);
+        words[2] &= !(1023_i64 << 40);
+        assert_eq!(infer_grid_base(40, &words, &tops), Some(-8));
+        assert_eq!(infer_grid_base(40, &words[..42], &tops), None);
+        assert_eq!(infer_grid_base(40, &[0; 43], &[None; 256]), None);
+        assert_eq!(infer_grid_base(40, &words, &[Some(i32::MAX); 256]), None);
     }
 
     #[test]
