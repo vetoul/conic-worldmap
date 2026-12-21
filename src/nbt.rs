@@ -151,7 +151,7 @@ impl Projection {
         use Projection::*;
         match (self, name) {
             (Full, _) => Full,
-            (Chunk | Level, "xPos" | "yPos" | "zPos") | (Chunk, "DataVersion") => Full,
+            (Chunk | Level, "xPos" | "yPos" | "zPos") | (Chunk, "DataVersion" | "status") => Full,
             (Chunk, "Level") => Level,
             (Chunk | Level, "sections" | "Sections") => Section,
             (Level, "Biomes") => Full,
@@ -159,8 +159,8 @@ impl Projection {
             (Heightmaps, "WORLD_SURFACE") => Full,
             (
                 Section,
-                "Y" | "block_states" | "biomes" | "Palette" | "BlockStates" | "Blocks" | "Data"
-                | "Add",
+                "Y" | "block_states" | "biomes" | "noise_biomes" | "Palette" | "BlockStates"
+                | "Blocks" | "Data" | "Add",
             ) => Full,
             _ => Discard,
         }

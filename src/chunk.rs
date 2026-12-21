@@ -203,7 +203,7 @@ impl Section {
         }
     }
 
-    fn from_nbt(compound: &Nbt) -> Section {
+    fn from_nbt(compound: &Nbt, pending_biomes: bool) -> Section {
         let y = compound.get("Y").and_then(|n| n.as_i32()).unwrap_or(0);
         // Modern: block_states / biomes compounds; 1.13-1.17: capitalized
         // Palette / BlockStates fields directly on the section.
@@ -225,7 +225,14 @@ impl Section {
                 long_array(compound.get("BlockStates")),
             ),
         };
-        let (biome_palette, biome_data) = match compound.get("biomes") {
+        let biomes = if pending_biomes {
+            compound
+                .get("noise_biomes")
+                .or_else(|| compound.get("biomes"))
+        } else {
+            compound.get("biomes")
+        };
+        let (biome_palette, biome_data) = match biomes {
             Some(biomes) => (
                 biomes
                     .get("palette")
@@ -409,9 +416,19 @@ impl Chunk {
         {
             return Err(WorldError::Nbt("section Y outside supported range".into()));
         }
+        // During the 26.4 upgrade, biomes may be a plains placeholder.
+        // Until upscaling is complete the original 4x4x4 grid is authoritative.
+        let pending_biomes = root
+            .get("DataVersion")
+            .and_then(Nbt::as_i32)
+            .is_some_and(|v| v >= 5116)
+            && matches!(
+                root.get("status").and_then(Nbt::as_str),
+                Some("minecraft:noise_biomes" | "noise_biomes")
+            );
         let mut raw: Vec<Section> = sections
             .iter()
-            .map(Section::from_nbt)
+            .map(|section| Section::from_nbt(section, pending_biomes))
             .filter(|s| s.y >= y_min)
             .collect();
         raw.sort_by_key(|s| s.y);
@@ -447,7 +464,7 @@ impl Chunk {
             legacy_biomes_from(level, root.get("DataVersion").and_then(Nbt::as_i32));
         let mut raw = Vec::with_capacity(sections.len());
         for tag in sections {
-            let mut section = Section::from_nbt(tag);
+            let mut section = Section::from_nbt(tag, false);
             if i8::try_from(section.y).is_err() {
                 continue;
             }
@@ -1169,6 +1186,39 @@ mod tests {
                 ])]),
             ),
         ])
+    }
+
+    #[test]
+    fn pending_biomes_use_the_saved_noise_grid_only_until_upscaling() {
+        for (version, status, expected) in [
+            (5115_i32, "noise_biomes", "plains"),
+            (5116, "noise_biomes", "desert"),
+            (5136, "minecraft:noise_biomes", "desert"),
+            (5141, "minecraft:full", "plains"),
+        ] {
+            let mut bytes = b"\x0a\0\0\x03\0\x0bDataVersion".to_vec();
+            bytes.extend(version.to_be_bytes());
+            bytes.extend(b"\x08\0\x06status");
+            bytes.extend((status.len() as u16).to_be_bytes());
+            bytes.extend(status.as_bytes());
+            for name in ["xPos", "yPos", "zPos"] {
+                bytes.extend(b"\x03\0\x04");
+                bytes.extend(name.as_bytes());
+                bytes.extend([0; 4]);
+            }
+            bytes.extend(b"\x09\0\x08sections\x0a\0\0\0\x01\x01\0\x01Y\0");
+            for (field, value) in [("biomes", "plains"), ("noise_biomes", "desert")] {
+                bytes.extend([10, 0, field.len() as u8]);
+                bytes.extend(field.as_bytes());
+                bytes.extend(b"\x09\0\x07palette\x08\0\0\0\x01\0\x06");
+                bytes.extend(value.as_bytes());
+                bytes.push(0);
+            }
+            bytes.extend([0, 0]);
+            let root = crate::nbt::read_terrain(&bytes).unwrap();
+            let chunk = Chunk::parse(&root).unwrap();
+            assert_eq!(chunk.sections[0].biome_palette, [expected]);
+        }
     }
 
     #[test]
