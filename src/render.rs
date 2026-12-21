@@ -6,6 +6,7 @@
 //! block that colors it and tracks the water surface; this module turns those
 //! scans into pixels and finally blends/shades the whole buffer.
 
+use std::borrow::Borrow;
 use std::collections::BTreeSet;
 
 use crate::chunk::Chunk;
@@ -105,13 +106,16 @@ pub fn render(
     options: &RenderOptions,
 ) -> Result<RenderResult, WorldError> {
     Ok(render_with(
-        table,
         request,
         options,
         VerticalView::Surface,
         &[1],
         chunk_coordinates(request),
-        |x, z| Ok(cache.chunk_resolved(x, z, table)),
+        |x, z| {
+            Ok(cache
+                .chunk_resolved(x, z, table)
+                .map(|(chunk, defs)| (chunk, defs, table)))
+        },
     )?
     .remove(0))
 }
@@ -127,6 +131,8 @@ pub enum VerticalView {
 }
 
 /// Render directly from an open region without inserting chunks in another LRU.
+/// Each chunk uses its own DataVersion when present. The provided version
+/// supplies a fallback for chunks without one.
 /// Fill the reused buffer with named NBT and return true for each present chunk.
 pub fn render_streamed(
     data_version: i32,
@@ -215,53 +221,50 @@ pub fn render_streamed_with_errors(
             "invalid render levels or column settings".into(),
         ));
     }
-    let mapping = crate::mapping::embedded::load(data_version)?;
-    let table = mapping.table.as_ref();
     let mut raw = Vec::new();
-    render_with(
-        table,
-        request,
-        options,
-        view,
-        levels,
-        coordinates,
-        |x, z| {
-            let mut resolve = || {
-                raw.clear();
-                if !read(x, z, &mut raw)? {
-                    return Ok(None);
-                }
-                let root = crate::nbt::read_terrain(&raw).map_err(WorldError::Nbt)?;
-                let level = root.get("Level").unwrap_or(&root);
-                if level.get("sections").is_none() && level.get("Sections").is_none() {
-                    return Ok(None);
-                }
-                let mut chunk = Chunk::parse(&root)?;
-                chunk.x = x;
-                chunk.z = z;
-                let defs = crate::cache::resolve_sections(&chunk, table);
-                Ok(Some((
-                    std::sync::Arc::new(chunk),
-                    std::sync::Arc::new(defs),
-                )))
+    render_with(request, options, view, levels, coordinates, |x, z| {
+        let mut resolve = || {
+            raw.clear();
+            if !read(x, z, &mut raw)? {
+                return Ok(None);
+            }
+            let root = crate::nbt::read_terrain(&raw).map_err(WorldError::Nbt)?;
+            let level = root.get("Level").unwrap_or(&root);
+            if level.get("sections").is_none() && level.get("Sections").is_none() {
+                return Ok(None);
+            }
+            let version = match root.get("DataVersion") {
+                Some(value) => value
+                    .as_i32()
+                    .ok_or_else(|| WorldError::Nbt("invalid DataVersion".into()))?,
+                None => data_version,
             };
-            resolve().or_else(|err| {
-                on_error(x, z, err)?;
-                Ok(None)
-            })
-        },
-    )
+            let table = crate::mapping::embedded::table(version)?;
+            let mut chunk = Chunk::parse(&root)?;
+            chunk.x = x;
+            chunk.z = z;
+            let defs = crate::cache::resolve_sections(&chunk, table);
+            Ok(Some((chunk, defs, table)))
+        };
+        resolve().or_else(|err| {
+            if matches!(err, WorldError::Color(_)) {
+                return Err(err);
+            }
+            on_error(x, z, err)?;
+            Ok(None)
+        })
+    })
 }
 
-type Resolved = (std::sync::Arc<Chunk>, std::sync::Arc<Vec<Vec<BlockDef>>>);
-fn render_with(
-    table: &ColorTable,
+// A cached render borrows through Arc. A streamed render owns its chunk
+// and palette directly, avoiding two reference-counted allocations per read.
+fn render_with<'a, C: Borrow<Chunk>, D: Borrow<Vec<Vec<BlockDef>>>>(
     request: &RenderRequest,
     options: &RenderOptions,
     view: VerticalView,
     levels: &[usize],
     coordinates: impl IntoIterator<Item = (i32, i32)>,
-    mut resolve: impl FnMut(i32, i32) -> Result<Option<Resolved>, WorldError>,
+    mut resolve: impl FnMut(i32, i32) -> Result<Option<(C, D, &'a ColorTable)>, WorldError>,
 ) -> Result<Vec<RenderResult>, WorldError> {
     let stride = levels[0];
     let w = request.width as usize / stride;
@@ -296,16 +299,17 @@ fn render_with(
                 "chunk outside render request".into(),
             ));
         }
-        let Some((chunk, defs)) = resolve(chunk_x, chunk_z)? else {
+        let Some((chunk, defs, table)) = resolve(chunk_x, chunk_z)? else {
             continue;
         };
+        let chunk = chunk.borrow();
         if chunk.sections.is_empty() {
             continue;
         }
-        note_unknown_blocks(&chunk, table, &mut unknown_blocks);
+        note_unknown_blocks(chunk, table, &mut unknown_blocks);
         draw_chunk(
-            &chunk,
-            &defs,
+            chunk,
+            defs.borrow(),
             table,
             options,
             view,
@@ -607,6 +611,52 @@ mod tests {
         buffers.terrain_y = vec![72, 64, 63, 64];
         buffers.shade(2, 2, &RenderOptions::default());
         assert_eq!(buffers.surface, [OPAQUE, 0, OPAQUE, OPAQUE]);
+    }
+
+    #[test]
+    fn streamed_mapping_follows_chunk_version_in_any_order() {
+        let options = RenderOptions {
+            shading: false,
+            water: false,
+            ..RenderOptions::default()
+        };
+        for order in [[0, 1, 2], [2, 1, 0]] {
+            let images = render_streamed_in_order(
+                5141,
+                &RenderRequest::new(24, 8, 48, 16),
+                &options,
+                VerticalView::Surface,
+                &[1, 16],
+                order.map(|x| (x, 0)),
+                |x, _, raw| {
+                    raw.extend([10, 0, 0]);
+                    if x != 2 {
+                        raw.extend(b"\x03\0\x0bDataVersion");
+                        raw.extend(if x == 0 { 5023_i32 } else { 5141_i32 }.to_be_bytes());
+                    }
+                    for key in ["xPos", "yPos", "zPos"] {
+                        raw.extend(b"\x03\0\x04");
+                        raw.extend(key.as_bytes());
+                        raw.extend([0; 4]);
+                    }
+                    raw.extend(b"\x09\0\x08sections\x0a\0\0\0\x01\x01\0\x01Y\0");
+                    raw.extend(b"\x0a\0\x0cblock_states\x09\0\x07palette\x08\0\0\0\x01");
+                    let block = b"minecraft:chiseled_soulshale";
+                    raw.extend((block.len() as u16).to_be_bytes());
+                    raw.extend(block);
+                    raw.extend([0, 0, 0]);
+                    Ok(true)
+                },
+            )
+            .unwrap();
+            // Unknown to 26.3, present in 26.4.1, fallback when absent.
+            let colors = [[255u8; 4], [33, 78, 78, 255], [33, 78, 78, 255]];
+            assert_eq!(images[1].pixels, colors.concat());
+            for (x, pixel) in colors.into_iter().enumerate() {
+                assert_eq!(&images[0].pixels[x * 64..x * 64 + 4], &pixel);
+            }
+            assert_eq!(images[0].unknown_blocks, ["minecraft:chiseled_soulshale"]);
+        }
     }
 
     #[test]

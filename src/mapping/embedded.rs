@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Read;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use serde::Deserialize;
 
@@ -89,26 +89,37 @@ pub(crate) struct LoadedMapping {
 }
 
 static COMPILED: OnceLock<Result<CompiledMapping, String>> = OnceLock::new();
-static TABLES: OnceLock<Mutex<HashMap<usize, Arc<ColorTable>>>> = OnceLock::new();
+type TableSlot = OnceLock<Result<Arc<ColorTable>, String>>;
+static TABLES: OnceLock<Vec<TableSlot>> = OnceLock::new();
+
+// The timeline and its entries are immutable. A hot table lookup does not
+// need a global lock, and workers can build distinct versions concurrently.
+fn cached(
+    compiled: &'static CompiledMapping,
+    index: usize,
+) -> Result<&'static Arc<ColorTable>, WorldError> {
+    let tables = TABLES.get_or_init(|| compiled.versions.iter().map(|_| OnceLock::new()).collect());
+    tables[index]
+        .get_or_init(|| {
+            materialize(compiled, index)
+                .map(Arc::new)
+                .map_err(|err| err.to_string())
+        })
+        .as_ref()
+        .map_err(|msg| WorldError::Color(msg.clone()))
+}
+
+/// Borrow one version for the lifetime of a streamed chunk, with no label allocation.
+pub(crate) fn table(data_version: i32) -> Result<&'static ColorTable, WorldError> {
+    let compiled = compiled()?;
+    Ok(cached(compiled, select_version(compiled, data_version))?.as_ref())
+}
 
 /// Loads the embedded mapping for a world's `DataVersion`.
 pub(crate) fn load(data_version: i32) -> Result<LoadedMapping, WorldError> {
     let compiled = compiled()?;
     let index = select_version(compiled, data_version);
-    let table = {
-        let mut cache = TABLES
-            .get_or_init(|| Mutex::new(HashMap::new()))
-            .lock()
-            .map_err(|_| WorldError::Color("embedded mapping cache poisoned".to_string()))?;
-        match cache.get(&index) {
-            Some(table) => Arc::clone(table),
-            None => {
-                let table = Arc::new(materialize(compiled, index)?);
-                cache.insert(index, Arc::clone(&table));
-                table
-            }
-        }
-    };
+    let table = Arc::clone(cached(compiled, index)?);
     let version = &compiled.versions[index];
     Ok(LoadedMapping {
         table,

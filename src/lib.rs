@@ -69,8 +69,8 @@ pub use render::{
 pub const MIN_DATA_VERSION: i32 = 169;
 
 /// The newest world `DataVersion` this build was checked against: Minecraft
-/// 26.4.
-pub const MAX_DATA_VERSION: i32 = 5136;
+/// 26.4.1.
+pub const MAX_DATA_VERSION: i32 = 5141;
 
 /// Whether a world saved with `data_version` has a layout this build knows.
 ///
