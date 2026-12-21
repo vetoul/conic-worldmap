@@ -1,0 +1,183 @@
+{
+  "biome_keys": "names",
+  "biomes": {
+    "added": {
+      "minecraft:ice_caves": [
+        "80b497",
+        "60a17b",
+        "14559b",
+        "8f7a5a"
+      ]
+    },
+    "changed": {},
+    "removed": []
+  },
+  "blocks": {
+    "added": {
+      "minecraft:brittle_ice": {
+        "default": {
+          "color": "91b7fd",
+          "tint": "none"
+        },
+        "states": {
+          "age=0": {
+            "color": "91b7fd",
+            "tint": "none"
+          },
+          "age=1": {
+            "color": "91b7fc",
+            "tint": "none"
+          },
+          "age=2": {
+            "color": "91b5fa",
+            "tint": "none"
+          },
+          "age=3": {
+            "color": "8baff6",
+            "tint": "none"
+          }
+        }
+      },
+      "minecraft:calcite_pillar": {
+        "default": {
+          "color": "dcdddb",
+          "tint": "none"
+        },
+        "states": {
+          "axis=x": {
+            "color": "d8d9d7",
+            "tint": "none"
+          },
+          "axis=y": {
+            "color": "dcdddb",
+            "tint": "none"
+          },
+          "axis=z": {
+            "color": "d8d9d7",
+            "tint": "none"
+          }
+        }
+      },
+      "minecraft:calcite_slab": {
+        "color": "dfe0dc",
+        "tint": "none"
+      },
+      "minecraft:calcite_stairs": {
+        "color": "dfe0dc",
+        "tint": "none"
+      },
+      "minecraft:calcite_wall": {
+        "color": "dfe0dc",
+        "tint": "none"
+      },
+      "minecraft:chiseled_packed_ice": {
+        "color": "89a8ed",
+        "tint": "none"
+      },
+      "minecraft:chiseled_soulshale": {
+        "color": "214e4e",
+        "tint": "none"
+      },
+      "minecraft:ice_crystal": {
+        "color": "a5c3fb",
+        "tint": "none"
+      },
+      "minecraft:icicle": {
+        "default": {
+          "color": "b5cdfb",
+          "tint": "none"
+        },
+        "states": {
+          "thickness=base": {
+            "color": "9bbaf8",
+            "tint": "none"
+          },
+          "thickness=frustum": {
+            "color": "97b7f7",
+            "tint": "none"
+          },
+          "thickness=middle": {
+            "color": "9dbcf7",
+            "tint": "none"
+          },
+          "thickness=tip": {
+            "color": "b5cdfb",
+            "tint": "none"
+          },
+          "thickness=tip_merge": {
+            "color": "9fbdf8",
+            "tint": "none"
+          }
+        }
+      },
+      "minecraft:packed_ice_brick_slab": {
+        "color": "85a5ed",
+        "tint": "none"
+      },
+      "minecraft:packed_ice_brick_stairs": {
+        "color": "85a5ed",
+        "tint": "none"
+      },
+      "minecraft:packed_ice_brick_wall": {
+        "color": "85a5ed",
+        "tint": "none"
+      },
+      "minecraft:packed_ice_bricks": {
+        "color": "85a5ed",
+        "tint": "none"
+      },
+      "minecraft:polished_calcite": {
+        "color": "d9dad9",
+        "tint": "none"
+      },
+      "minecraft:polished_calcite_brick_slab": {
+        "color": "d4d5d4",
+        "tint": "none"
+      },
+      "minecraft:polished_calcite_brick_stairs": {
+        "color": "d4d5d4",
+        "tint": "none"
+      },
+      "minecraft:polished_calcite_brick_wall": {
+        "color": "d4d5d4",
+        "tint": "none"
+      },
+      "minecraft:polished_calcite_bricks": {
+        "color": "d4d5d4",
+        "tint": "none"
+      },
+      "minecraft:polished_calcite_slab": {
+        "color": "d9dad9",
+        "tint": "none"
+      },
+      "minecraft:polished_calcite_stairs": {
+        "color": "d9dad9",
+        "tint": "none"
+      },
+      "minecraft:polished_calcite_wall": {
+        "color": "d9dad9",
+        "tint": "none"
+      },
+      "minecraft:snow_brick_slab": {
+        "color": "eef8f8",
+        "tint": "none"
+      },
+      "minecraft:snow_brick_stairs": {
+        "color": "eef8f8",
+        "tint": "none"
+      },
+      "minecraft:snow_brick_wall": {
+        "color": "eef8f8",
+        "tint": "none"
+      },
+      "minecraft:snow_bricks": {
+        "color": "eef8f8",
+        "tint": "none"
+      }
+    },
+    "changed": {},
+    "removed": []
+  },
+  "label": "26.4",
+  "min_data_version": 5122
+}

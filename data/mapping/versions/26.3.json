@@ -14,12 +14,28 @@
   },
   "blocks": {
     "added": {
+      "minecraft:black_concrete_slab": {
+        "color": "080a0f",
+        "tint": "none"
+      },
+      "minecraft:black_concrete_stairs": {
+        "color": "080a0f",
+        "tint": "none"
+      },
       "minecraft:black_wool_slab": {
         "color": "141519",
         "tint": "none"
       },
       "minecraft:black_wool_stairs": {
         "color": "141519",
+        "tint": "none"
+      },
+      "minecraft:blue_concrete_slab": {
+        "color": "2c2e8f",
+        "tint": "none"
+      },
+      "minecraft:blue_concrete_stairs": {
+        "color": "2c2e8f",
         "tint": "none"
       },
       "minecraft:blue_wool_slab": {
@@ -30,12 +46,28 @@
         "color": "35399d",
         "tint": "none"
       },
+      "minecraft:brown_concrete_slab": {
+        "color": "603b1f",
+        "tint": "none"
+      },
+      "minecraft:brown_concrete_stairs": {
+        "color": "603b1f",
+        "tint": "none"
+      },
       "minecraft:brown_wool_slab": {
         "color": "724728",
         "tint": "none"
       },
       "minecraft:brown_wool_stairs": {
         "color": "724728",
+        "tint": "none"
+      },
+      "minecraft:cyan_concrete_slab": {
+        "color": "157788",
+        "tint": "none"
+      },
+      "minecraft:cyan_concrete_stairs": {
+        "color": "157788",
         "tint": "none"
       },
       "minecraft:cyan_wool_slab": {
@@ -46,12 +78,28 @@
         "color": "158991",
         "tint": "none"
       },
+      "minecraft:gray_concrete_slab": {
+        "color": "36393d",
+        "tint": "none"
+      },
+      "minecraft:gray_concrete_stairs": {
+        "color": "36393d",
+        "tint": "none"
+      },
       "minecraft:gray_wool_slab": {
         "color": "3e4447",
         "tint": "none"
       },
       "minecraft:gray_wool_stairs": {
         "color": "3e4447",
+        "tint": "none"
+      },
+      "minecraft:green_concrete_slab": {
+        "color": "495b24",
+        "tint": "none"
+      },
+      "minecraft:green_concrete_stairs": {
+        "color": "495b24",
         "tint": "none"
       },
       "minecraft:green_wool_slab": {
@@ -62,12 +110,28 @@
         "color": "546d1b",
         "tint": "none"
       },
+      "minecraft:light_blue_concrete_slab": {
+        "color": "2389c6",
+        "tint": "none"
+      },
+      "minecraft:light_blue_concrete_stairs": {
+        "color": "2389c6",
+        "tint": "none"
+      },
       "minecraft:light_blue_wool_slab": {
         "color": "3aafd9",
         "tint": "none"
       },
       "minecraft:light_blue_wool_stairs": {
         "color": "3aafd9",
+        "tint": "none"
+      },
+      "minecraft:light_gray_concrete_slab": {
+        "color": "7d7d73",
+        "tint": "none"
+      },
+      "minecraft:light_gray_concrete_stairs": {
+        "color": "7d7d73",
         "tint": "none"
       },
       "minecraft:light_gray_wool_slab": {
@@ -78,6 +142,14 @@
         "color": "8e8e86",
         "tint": "none"
       },
+      "minecraft:lime_concrete_slab": {
+        "color": "5ea818",
+        "tint": "none"
+      },
+      "minecraft:lime_concrete_stairs": {
+        "color": "5ea818",
+        "tint": "none"
+      },
       "minecraft:lime_wool_slab": {
         "color": "70b919",
         "tint": "none"
@@ -86,12 +158,28 @@
         "color": "70b919",
         "tint": "none"
       },
+      "minecraft:magenta_concrete_slab": {
+        "color": "a9309f",
+        "tint": "none"
+      },
+      "minecraft:magenta_concrete_stairs": {
+        "color": "a9309f",
+        "tint": "none"
+      },
       "minecraft:magenta_wool_slab": {
         "color": "bd44b3",
         "tint": "none"
       },
       "minecraft:magenta_wool_stairs": {
         "color": "bd44b3",
+        "tint": "none"
+      },
+      "minecraft:orange_concrete_slab": {
+        "color": "e06100",
+        "tint": "none"
+      },
+      "minecraft:orange_concrete_stairs": {
+        "color": "e06100",
         "tint": "none"
       },
       "minecraft:orange_poplar_leaves": {
@@ -104,6 +192,14 @@
       },
       "minecraft:orange_wool_stairs": {
         "color": "f07613",
+        "tint": "none"
+      },
+      "minecraft:pink_concrete_slab": {
+        "color": "d5658e",
+        "tint": "none"
+      },
+      "minecraft:pink_concrete_stairs": {
+        "color": "d5658e",
         "tint": "none"
       },
       "minecraft:pink_wool_slab": {
@@ -131,11 +227,11 @@
         "tint": "none"
       },
       "minecraft:poplar_hanging_sign": {
-        "color": "918780",
+        "color": "90877f",
         "tint": "none"
       },
       "minecraft:poplar_log": {
-        "color": "897b6a",
+        "color": "887a6e",
         "tint": "none"
       },
       "minecraft:poplar_planks": {
@@ -171,7 +267,7 @@
         "tint": "none"
       },
       "minecraft:poplar_wall_hanging_sign": {
-        "color": "918780",
+        "color": "90877f",
         "tint": "none"
       },
       "minecraft:poplar_wall_sign": {
@@ -186,12 +282,28 @@
         "color": "7c4435",
         "tint": "none"
       },
+      "minecraft:purple_concrete_slab": {
+        "color": "641f9c",
+        "tint": "none"
+      },
+      "minecraft:purple_concrete_stairs": {
+        "color": "641f9c",
+        "tint": "none"
+      },
       "minecraft:purple_wool_slab": {
         "color": "792aac",
         "tint": "none"
       },
       "minecraft:purple_wool_stairs": {
         "color": "792aac",
+        "tint": "none"
+      },
+      "minecraft:red_concrete_slab": {
+        "color": "8e2020",
+        "tint": "none"
+      },
+      "minecraft:red_concrete_stairs": {
+        "color": "8e2020",
         "tint": "none"
       },
       "minecraft:red_poplar_leaves": {
@@ -226,12 +338,28 @@
         "color": "a4988b",
         "tint": "none"
       },
+      "minecraft:white_concrete_slab": {
+        "color": "cfd5d6",
+        "tint": "none"
+      },
+      "minecraft:white_concrete_stairs": {
+        "color": "cfd5d6",
+        "tint": "none"
+      },
       "minecraft:white_wool_slab": {
         "color": "e9ecec",
         "tint": "none"
       },
       "minecraft:white_wool_stairs": {
         "color": "e9ecec",
+        "tint": "none"
+      },
+      "minecraft:yellow_concrete_slab": {
+        "color": "f0af15",
+        "tint": "none"
+      },
+      "minecraft:yellow_concrete_stairs": {
+        "color": "f0af15",
         "tint": "none"
       },
       "minecraft:yellow_poplar_leaves": {

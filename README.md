@@ -44,7 +44,7 @@ The renderer logic is a port of MCA Selector's `ChunkRenderer_21w43a` and its po
   repeated renders cheap.
 - **Version detection** — the color table is selected automatically from the world's DataVersion (<
   1451 pre-flattening CSV, 1451–2833 legacy JSON, 2834+ modern JSON). All mappings are compiled into
-  one version timeline (interned definitions, ~33 KB embedded); a world newer than the newest
+  one version timeline (interned definitions, ~35 KB embedded); a world newer than the newest
   timeline entry falls back to it.
 - **Unknown-block reporting** — `RenderResult::unknown_blocks` lists block names the active color
   table cannot resolve (they render white), so callers can warn instead of silently showing a white
@@ -238,7 +238,7 @@ The crate is split into small, single-purpose modules:
 
 Color mapping data lives in `data/mapping/` and is compiled into `src/mapping/mapping.bin.zlib`:
 
-- `versions/1.13.json` … `versions/26.3.json` — canonical per-version deltas, reviewable as diffs
+- `versions/1.13.json` … `versions/26.4.json` — canonical per-version deltas, reviewable as diffs
   (the previous per-version JSONs, ~1.3 MB, are no longer embedded),
 - `color_properties.json` — transparent/water/foliage lists,
 - `pre_flattening/colors.csv`, `pre_flattening/biome_colors.csv` — 1.9–1.12.
@@ -291,8 +291,8 @@ A 1024×1024 render of a test world, produced by conic-worldmap:
   blocks added after the embedded table for the world's version. They are listed in
   `RenderResult::unknown_blocks`; render a world from an unknown/newer version and check that list
   before trusting the preview.
-- **Some block states lose their exact color.** 26.3+ palettes can omit state properties, so the 112
-  state-colored blocks (beds, candles, crops) fall back to the block's default color.
+- **Compact block palettes** use registry defaults for the state-dependent colors in 26.3
+  and 26.4. Modded states and resource pack overrides can differ from the built-in colors.
 - **Water handling is a top-down approximation** (waterlogged blocks, depth blending and surface
   shading as in MCA Selector's `shade` pass), not a faithful volumetric water model.
 - **Column data is surface-only.** It describes the block column that the map draws, not the blocks

@@ -5,16 +5,34 @@ the crate embeds. The compiled artifact is `../../src/mapping/mapping.bin.zlib`.
 
 | Path | Contents |
 |---|---|
-| `versions/1.13.json` … `versions/26.3.json` | canonical per-version deltas (reviewable) |
+| `versions/1.13.json` … `versions/26.4.json` | canonical per-version deltas (reviewable) |
+| `compact_defaults.json` | default color-state keys for compact block palettes |
 | `color_properties.json` | version-independent runtime flags (transparent/water/foliage lists) |
 | `pre_flattening/colors.csv`, `biome_colors.csv` | 1.9–1.12 numeric block/biome colors |
 
-Provenance: the blocking data is derived from MCA Selector's generated color
+The base tables come from MCA Selector's generated color
 mappings (MIT, see `THIRD_PARTY_LICENSES.md`). The raw per-version JSON files
 are only an import input; they are not embedded and are not kept in the tree
 (the last imported copies are in git history at the commit that introduced the
 delta files). Fetch/regenerate them with MCA Selector's mapping generator if a
 new import is needed.
+
+The 26.3 import also assigns the full concrete block color to its stairs
+and slabs. The game can store a default state as a bare name. For the
+112 state-dependent blocks in 26.3 and 115 in 26.4, the compiler selects
+the matching state from `compact_defaults.json`. Each key consists of
+the sorted color properties of the local Java Edition registry's
+`Block.defaultBlockState()`. Explicit properties still select their own
+colors at render time.
+
+The 26.4 delta is maintained directly. The importer reads and preserves
+it. Its first snapshot with new blocks is DataVersion 5122. The 25 block
+colors are integer averages of nontransparent top-face pixels from a
+local Minecraft Java Edition 26.4.1 installation. Crossed plants and
+icicles use the visible sprite, with separate entries for thickness and
+brittle ice age. The Ice Caves tints use the biome's water color and the
+grass, foliage and dry foliage lookup at temperature and downfall zero.
+No game textures are distributed.
 
 ## Delta format
 
@@ -82,7 +100,7 @@ is byte-for-byte.
 |---|---|
 | former per-version JSONs (no longer embedded) | ~1.33 MB |
 | canonical deltas + properties + CSVs (repo source) | ~470 KB |
-| embedded `mapping.bin.zlib` | ~33 KB |
+| embedded `mapping.bin.zlib` | ~35 KB |
 
 The compiled form interns leaf definitions, layouts and biome tints, and stores
 each block/biome as a run-length version timeline, so a definition is stored

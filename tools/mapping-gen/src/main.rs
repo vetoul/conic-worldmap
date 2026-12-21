@@ -48,7 +48,8 @@ struct VersionSpec {
     label: &'static str,
     min_data_version: i32,
     /// Path under the raw mapping directory used by `--import`.
-    raw: &'static str,
+    /// A native delta has no corresponding raw file.
+    raw: Option<&'static str>,
     biome_keys: BiomeKeys,
 }
 
@@ -60,79 +61,85 @@ const VERSIONS: &[VersionSpec] = &[
     VersionSpec {
         label: "1.13",
         min_data_version: 1451,
-        raw: "java_1_13/colors_17w47a.json",
+        raw: Some("java_1_13/colors_17w47a.json"),
         biome_keys: BiomeKeys::Ids,
     },
     VersionSpec {
         label: "1.14",
         min_data_version: 1901,
-        raw: "java_1_14/colors_18w43a.json",
+        raw: Some("java_1_14/colors_18w43a.json"),
         biome_keys: BiomeKeys::Ids,
     },
     VersionSpec {
         label: "1.15",
         min_data_version: 2200,
-        raw: "java_1_15/colors_19w34a.json",
+        raw: Some("java_1_15/colors_19w34a.json"),
         biome_keys: BiomeKeys::Ids,
     },
     VersionSpec {
         label: "1.16",
         min_data_version: 2504,
-        raw: "java_1_16/colors_20w06a.json",
+        raw: Some("java_1_16/colors_20w06a.json"),
         biome_keys: BiomeKeys::Ids,
     },
     VersionSpec {
         label: "1.17",
         min_data_version: 2681,
-        raw: "java_1_17/colors_20w45a.json",
+        raw: Some("java_1_17/colors_20w45a.json"),
         biome_keys: BiomeKeys::Ids,
     },
     VersionSpec {
         label: "1.18",
         min_data_version: 2834,
-        raw: "java_1_18/colors_21w37a.json",
+        raw: Some("java_1_18/colors_21w37a.json"),
         biome_keys: BiomeKeys::Names,
     },
     VersionSpec {
         label: "1.19",
         min_data_version: 3080,
-        raw: "java_1_19/colors_22w11a.json",
+        raw: Some("java_1_19/colors_22w11a.json"),
         biome_keys: BiomeKeys::Names,
     },
     VersionSpec {
         label: "1.20",
         min_data_version: 3207,
-        raw: "java_1_20/colors_23w12a.json",
+        raw: Some("java_1_20/colors_23w12a.json"),
         biome_keys: BiomeKeys::Names,
     },
     VersionSpec {
         label: "1.21",
         min_data_version: 3940,
-        raw: "java_1_21/colors_24w18a.json",
+        raw: Some("java_1_21/colors_24w18a.json"),
         biome_keys: BiomeKeys::Names,
     },
     VersionSpec {
         label: "1.21.5",
         min_data_version: 4536,
-        raw: "java_1_21/colors_25w32a.json",
+        raw: Some("java_1_21/colors_25w32a.json"),
         biome_keys: BiomeKeys::Names,
     },
     VersionSpec {
         label: "26.1",
         min_data_version: 4764,
-        raw: "java_26/colors_26.1-snapshot-1.json",
+        raw: Some("java_26/colors_26.1-snapshot-1.json"),
         biome_keys: BiomeKeys::Names,
     },
     VersionSpec {
         label: "26.2",
         min_data_version: 4883,
-        raw: "java_26/colors_26.2-snapshot-1.json",
+        raw: Some("java_26/colors_26.2-snapshot-1.json"),
         biome_keys: BiomeKeys::Names,
     },
     VersionSpec {
         label: "26.3",
         min_data_version: 4998,
-        raw: "java_26/colors_26.3-snapshot-1.json",
+        raw: Some("java_26/colors_26.3-snapshot-1.json"),
+        biome_keys: BiomeKeys::Names,
+    },
+    VersionSpec {
+        label: "26.4",
+        min_data_version: 5122,
+        raw: None,
         biome_keys: BiomeKeys::Names,
     },
 ];
@@ -242,12 +249,41 @@ fn import(raw: &Path, data: &Path) -> Result<(), String> {
     let mut prev_biomes: BTreeMap<String, Value> = BTreeMap::new();
 
     for spec in VERSIONS {
-        let raw_path = raw.join(spec.raw);
+        let Some(relative) = spec.raw else {
+            let doc = read_delta(data, spec)?;
+            (prev_blocks, prev_biomes) = apply_delta(&prev_blocks, &prev_biomes, &doc)?;
+            continue;
+        };
+        let raw_path = raw.join(relative);
         let text =
             fs::read_to_string(&raw_path).map_err(|e| format!("{}: {e}", raw_path.display()))?;
         let value: Value =
             serde_json::from_str(&text).map_err(|e| format!("{}: {e}", raw_path.display()))?;
-        let (blocks, biomes) = canonical_version(&value)?;
+        let (mut blocks, biomes) = canonical_version(&value)?;
+        if spec.label == "26.3" {
+            // The compact format gets its defaults directly from the
+            // registry at compile time. Avoid emitting an entire layout
+            // just because the raw export picked a different fallback.
+            for (name, def) in &mut blocks {
+                if let Some(old) = prev_blocks.get(name) {
+                    if def.get("states").is_some() && def.get("states") == old.get("states") {
+                        def["default"] = old["default"].clone();
+                    }
+                }
+            }
+            // The source table predates the addition of concrete shapes.
+            // Each shape uses precisely the same texture as its full block.
+            let shapes: Vec<_> = blocks
+                .iter()
+                .filter(|(name, _)| name.ends_with("_concrete"))
+                .flat_map(|(name, def)| {
+                    ["stairs", "slab"].map(|shape| (format!("{name}_{shape}"), def.clone()))
+                })
+                .collect();
+            for (name, def) in shapes {
+                blocks.entry(name).or_insert(def);
+            }
+        }
 
         let doc = json!({
             "label": spec.label,
@@ -606,35 +642,64 @@ fn entries_to_json(entries: BTreeMap<String, usize>) -> Value {
     )
 }
 
+fn read_delta(data: &Path, spec: &VersionSpec) -> Result<Value, String> {
+    let path = data.join("versions").join(format!("{}.json", spec.label));
+    let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let doc: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    if doc.get("label").and_then(Value::as_str) != Some(spec.label) {
+        return Err(format!(
+            "{}: label does not match {}",
+            path.display(),
+            spec.label
+        ));
+    }
+    if doc.get("min_data_version").and_then(Value::as_i64) != Some(i64::from(spec.min_data_version))
+    {
+        return Err(format!(
+            "{}: min_data_version does not match {}",
+            path.display(),
+            spec.min_data_version
+        ));
+    }
+    Ok(doc)
+}
+
+// In compact palettes, an omitted property compound means the block's
+// default state. Select its color once while compiling the timeline.
+fn compact_defaults(
+    blocks: &mut VersionMap,
+    defaults: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    for (name, def) in blocks {
+        if let Some(states) = def.get("states") {
+            let key = defaults
+                .get(name)
+                .ok_or_else(|| format!("missing default state for {name}"))?;
+            let color = states
+                .get(key)
+                .ok_or_else(|| format!("unknown default state for {name}: {key}"))?;
+            def["default"] = color.clone();
+        }
+    }
+    Ok(())
+}
+
 /// Compiles the canonical deltas into the compressed blob.
 fn compile(data: &Path) -> Result<Vec<u8>, String> {
+    let defaults =
+        fs::read_to_string(data.join("compact_defaults.json")).map_err(|e| e.to_string())?;
+    let defaults = serde_json::from_str(&defaults).map_err(|e| e.to_string())?;
     let mut version_blocks: Vec<VersionMap> = Vec::new();
     let mut version_biomes: Vec<VersionMap> = Vec::new();
     let mut prev_blocks = BTreeMap::new();
     let mut prev_biomes = BTreeMap::new();
 
     for spec in VERSIONS {
-        let path = data.join("versions").join(format!("{}.json", spec.label));
-        let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let doc: Value =
-            serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-        if doc.get("label").and_then(Value::as_str) != Some(spec.label) {
-            return Err(format!(
-                "{}: label does not match {}",
-                path.display(),
-                spec.label
-            ));
+        let doc = read_delta(data, spec)?;
+        let (mut blocks, biomes) = apply_delta(&prev_blocks, &prev_biomes, &doc)?;
+        if spec.min_data_version >= 4998 {
+            compact_defaults(&mut blocks, &defaults)?;
         }
-        if doc.get("min_data_version").and_then(Value::as_i64)
-            != Some(i64::from(spec.min_data_version))
-        {
-            return Err(format!(
-                "{}: min_data_version does not match {}",
-                path.display(),
-                spec.min_data_version
-            ));
-        }
-        let (blocks, biomes) = apply_delta(&prev_blocks, &prev_biomes, &doc)?;
         version_blocks.push(blocks.clone());
         version_biomes.push(biomes.clone());
         prev_blocks = blocks;

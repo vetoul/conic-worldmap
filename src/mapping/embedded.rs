@@ -324,9 +324,11 @@ mod tests {
         (4903, "26.2"),
         (4998, "26.3"),
         (5023, "26.3"),
-        // A world from a future Minecraft falls back to the newest mapping;
-        // its new blocks surface in `RenderResult::unknown_blocks`.
-        (6000, "26.3"),
+        (5121, "26.3"),
+        (5122, "26.4"),
+        (5141, "26.4"),
+        // Future versions fall back to the newest known mapping.
+        (6000, "26.4"),
     ];
 
     #[test]
@@ -404,6 +406,71 @@ mod tests {
         assert!(table.table.is_known("minecraft:stone"));
         assert!(!table.table.is_known("minecraft:not_a_real_block"));
         assert!(!table.table.is_known(""));
+    }
+
+    #[test]
+    fn concrete_shapes_and_ice_caves_select_the_right_version_and_state() {
+        let prior = load(5023).unwrap();
+        assert!(!prior.table.is_known("minecraft:ice_crystal"));
+        let table = &load(5136).unwrap().table;
+        let color = |name, props: &[(&str, &str)]| table.resolve_block(name, props).color;
+        assert_eq!(color("minecraft:brittle_ice", &[]), 0x91b7fd);
+        assert_eq!(color("minecraft:brittle_ice", &[("age", "3")]), 0x8baff6);
+        assert_eq!(
+            color("minecraft:calcite_pillar", &[("axis", "x")]),
+            0xd8d9d7
+        );
+        assert_eq!(color("minecraft:calcite_pillar", &[]), 0xdcdddb);
+        assert_eq!(
+            color(
+                "minecraft:icicle",
+                &[("thickness", "tip"), ("waterlogged", "false")]
+            ),
+            0xb5cdfb
+        );
+        assert_eq!(color("minecraft:snow_brick_wall", &[]), 0xeef8f8);
+        let biome = table.biome(table.resolve_biome("minecraft:ice_caves"));
+        assert_eq!(
+            (biome.water, biome.grass, biome.foliage, biome.dry_foliage),
+            (0x14559b, 0x80b497, 0x60a17b, 0x8f7a5a)
+        );
+        for shape in ["slab", "stairs"] {
+            let name = format!("minecraft:blue_concrete_{shape}");
+            assert!(prior.table.is_known(&name));
+            assert_eq!(
+                table.resolve_block(&name, &[]).color,
+                color("minecraft:blue_concrete", &[])
+            );
+        }
+    }
+
+    #[test]
+    fn compact_default_colors_match_explicit_registry_states() {
+        let defaults: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(include_str!("../../data/mapping/compact_defaults.json")).unwrap();
+        for (version, expected) in [(5023, 112), (5141, 115)] {
+            let mapping = load(version).unwrap();
+            let table = mapping.table;
+            let mut checked = 0;
+            for (name, when) in &defaults {
+                if !table.is_known(name) {
+                    continue;
+                }
+                let properties: Vec<_> = when
+                    .split(',')
+                    .map(|p| p.split_once('=').unwrap())
+                    .collect();
+                let compact = table.resolve_block(name, &[]);
+                let explicit = table.resolve_block(name, &properties);
+                assert_eq!(
+                    (compact.color, compact.tint),
+                    (explicit.color, explicit.tint),
+                    "{name}"
+                );
+                checked += 1;
+            }
+            assert_eq!(checked, expected);
+        }
     }
 
     #[test]
