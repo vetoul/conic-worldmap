@@ -40,14 +40,20 @@ fn renders_spawn_area() {
     assert_eq!(result.height, 256);
     assert_eq!(result.pixels.len(), 256 * 256 * 4);
 
-    let opaque = result.pixels.chunks_exact(4).filter(|p| p[3] != 0).count();
+    let opaque = result
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[3] != 0)
+        .count();
     assert!(opaque > 0, "no terrain rendered");
     assert!(opaque < 256 * 256, "world is mostly empty by design");
 
     // The visible world should contain more than a couple of distinct colors
     // (grass, dirt, sand, water, stone, ...).
     let mut colors = std::collections::HashSet::new();
-    for px in result.pixels.chunks_exact(4) {
+    for px in result.pixels.as_chunks::<4>().0 {
         if px[3] != 0 {
             colors.insert((px[0], px[1], px[2]));
         }
@@ -78,7 +84,7 @@ fn renders_without_water_and_shading() {
         )
         .unwrap();
     assert!(
-        result.pixels.chunks_exact(4).any(|p| p[3] != 0),
+        result.pixels.as_chunks::<4>().0.iter().any(|p| p[3] != 0),
         "expected terrain without water pass"
     );
 }
@@ -169,11 +175,17 @@ fn renders_world_2_spawn() {
     assert_eq!(result.width, 256);
     assert_eq!(result.height, 256);
 
-    let opaque = result.pixels.chunks_exact(4).filter(|p| p[3] != 0).count();
+    let opaque = result
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[3] != 0)
+        .count();
     assert!(opaque > 0, "no terrain rendered in 26.2 world");
 
     let mut colors = std::collections::HashSet::new();
-    for px in result.pixels.chunks_exact(4) {
+    for px in result.pixels.as_chunks::<4>().0 {
         if px[3] != 0 {
             colors.insert((px[0], px[1], px[2]));
         }

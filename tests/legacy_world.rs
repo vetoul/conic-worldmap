@@ -222,9 +222,14 @@ fn renders_palette_format_world() {
     assert_eq!(world.level().data_version, 1631);
     let pixels = render_16x16(&mut world, &palette_chunk(1631));
 
-    let opaque = pixels.chunks_exact(4).filter(|p| p[3] != 0).count();
+    let opaque = pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[3] != 0)
+        .count();
     assert_eq!(opaque, 16 * 16, "grass surface should cover the chunk");
-    for px in pixels.chunks_exact(4) {
+    for px in pixels.as_chunks::<4>().0 {
         if px[3] != 0 {
             // Grass: green channel dominates over red and blue.
             assert!(
@@ -250,9 +255,14 @@ fn renders_pre_flattening_world() {
     assert_eq!(world.level().data_version, 1343);
     let pixels = render_16x16(&mut world, &legacy_chunk(1343));
 
-    let opaque = pixels.chunks_exact(4).filter(|p| p[3] != 0).count();
+    let opaque = pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[3] != 0)
+        .count();
     assert_eq!(opaque, 16 * 16, "grass surface should cover the chunk");
-    for px in pixels.chunks_exact(4) {
+    for px in pixels.as_chunks::<4>().0 {
         if px[3] != 0 {
             assert!(
                 px[1] > px[0] && px[1] > px[2],

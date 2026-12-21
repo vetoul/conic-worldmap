@@ -24,7 +24,7 @@ fn main() {
     let mut blueish = 0usize;
     let mut white = 0usize;
     let mut counts: std::collections::HashMap<(u8, u8, u8), usize> = Default::default();
-    for c in px.chunks_exact(4) {
+    for c in px.as_chunks::<4>().0 {
         if c[3] == 0 {
             continue;
         }

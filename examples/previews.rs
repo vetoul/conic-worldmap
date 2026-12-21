@@ -93,7 +93,13 @@ fn main() {
                 )
                 .expect("failed to write png");
 
-                let opaque = result.pixels.chunks_exact(4).filter(|p| p[3] != 0).count();
+                let opaque = result
+                    .pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .filter(|p| p[3] != 0)
+                    .count();
                 let min_x = cx - (size as i32) / 2;
                 let min_z = cz - (size as i32) / 2;
                 println!(
@@ -314,7 +320,13 @@ fn measure(world: &mut WorldMap, cx: i32, cz: i32, size: u32, opts: &RenderOptio
     match world.render(&RenderRequest::new(cx, cz, size, size), opts) {
         Ok(res) => {
             let total = (res.width * res.height) as f64;
-            let opaque = res.pixels.chunks_exact(4).filter(|p| p[3] != 0).count() as f64;
+            let opaque = res
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| p[3] != 0)
+                .count() as f64;
             opaque / total
         }
         Err(e) => {
