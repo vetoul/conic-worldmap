@@ -98,7 +98,7 @@ impl BlockState {
         if let Some(fields) = fields {
             for (key, value) in fields {
                 if let Some(value) = value.as_str() {
-                    properties.push((key.clone(), value.to_string()));
+                    properties.push((key.to_string(), value.to_string()));
                 }
             }
         }
@@ -109,25 +109,12 @@ impl BlockState {
 /// Reads a section's packed long array, accepting both `LongArray` and
 /// `ByteArray` NBT storage (1.13-1.17 used bytes).
 fn long_array(tag: Option<&Nbt>) -> Vec<u64> {
-    match tag {
-        Some(t) => {
-            if let Some(longs) = t.as_long_array() {
-                longs.iter().map(|l| *l as u64).collect()
-            } else if let Some(bytes) = t.as_byte_array() {
-                let (chunks, _) = bytes.as_chunks::<8>();
-                let mut out = Vec::with_capacity(chunks.len());
-                for chunk in chunks {
-                    let mut buf = [0u8; 8];
-                    buf.copy_from_slice(chunk);
-                    out.push(u64::from_be_bytes(buf));
-                }
-                out
-            } else {
-                Vec::new()
-            }
-        }
-        None => Vec::new(),
-    }
+    let words = match tag {
+        Some(Nbt::LongArray(words)) => words.as_ref(),
+        Some(Nbt::ByteArray(bytes)) => bytes.as_chunks::<8>().0,
+        _ => return Vec::new(),
+    };
+    words.iter().copied().map(u64::from_be_bytes).collect()
 }
 
 /// Decode a linear YZX index in a 4096-block section. Some saves retain
@@ -659,7 +646,8 @@ fn custom_grid_base(level: &Nbt, sections: &[Section], layers: usize) -> Option<
             }
         }
     }
-    infer_grid_base(layers, surface, &tops)
+    let heights: Vec<_> = surface.iter().copied().map(i64::from_be_bytes).collect();
+    infer_grid_base(layers, &heights, &tops)
 }
 
 /// Reads the chunk-level biome storage, translating 1.15+ byte-encoded ints.
@@ -809,11 +797,22 @@ mod tests {
         assert_eq!(decode_block_index(&[u64::MAX; 256], 16, 4095), Some(15));
     }
 
-    fn name(n: &str) -> Nbt {
+    fn long_array_tag(words: &[i64]) -> Nbt<'static> {
+        Nbt::LongArray(
+            words
+                .iter()
+                .copied()
+                .map(i64::to_be_bytes)
+                .collect::<Vec<_>>()
+                .into(),
+        )
+    }
+
+    fn name(n: &str) -> Nbt<'_> {
         Nbt::Compound(vec![("Name".into(), Nbt::String(n.into()))])
     }
 
-    fn palette_section(y: i32, palette: Vec<&str>, states: Vec<u8>) -> Nbt {
+    fn palette_section(y: i32, palette: Vec<&str>, states: Vec<u8>) -> Nbt<'_> {
         Nbt::Compound(vec![
             ("Y".into(), Nbt::Int(y)),
             (
@@ -824,7 +823,7 @@ mod tests {
         ])
     }
 
-    fn level_root(x: i32, z: i32, sections: Vec<Nbt>, biomes: Nbt) -> Nbt {
+    fn level_root<'a>(x: i32, z: i32, sections: Vec<Nbt<'a>>, biomes: Nbt<'a>) -> Nbt<'a> {
         Nbt::Compound(vec![
             ("xPos".into(), Nbt::Int(x)),
             ("zPos".into(), Nbt::Int(z)),
@@ -864,10 +863,7 @@ mod tests {
         };
         level.push((
             "Heightmaps".into(),
-            Nbt::Compound(vec![(
-                "WORLD_SURFACE".into(),
-                Nbt::LongArray(words.clone()),
-            )]),
+            Nbt::Compound(vec![("WORLD_SURFACE".into(), long_array_tag(&words))]),
         ));
         let chunk = Chunk::parse(&root).unwrap();
         assert_eq!(chunk.y_min, -8);
@@ -986,7 +982,7 @@ mod tests {
         assert_eq!(biomes.biome_id(8, 0, 0), 7);
     }
 
-    fn legacy_with_add(add: Nbt) -> Nbt {
+    fn legacy_with_add(add: Nbt<'_>) -> Nbt<'_> {
         let mut blocks = vec![0u8; 4096];
         blocks[0] = 1;
         blocks[1] = 255;
@@ -1084,7 +1080,7 @@ mod tests {
         assert_eq!(chunk.sections.len(), 1);
     }
 
-    fn modern_chunk(palette: Nbt) -> Nbt {
+    fn modern_chunk(palette: Nbt<'_>) -> Nbt<'_> {
         Nbt::Compound(vec![
             ("xPos".into(), Nbt::Int(0)),
             ("zPos".into(), Nbt::Int(0)),
@@ -1152,7 +1148,7 @@ mod tests {
 
     /// Packs palette indices per long, LSB-first and without crossing a long
     /// boundary, which is the layout section containers use.
-    fn pack_indices(values: &[(usize, u64)], bits: usize, longs: usize) -> Nbt {
+    fn pack_indices(values: &[(usize, u64)], bits: usize, longs: usize) -> Nbt<'static> {
         let per_long = 64 / bits;
         let mut data = vec![0i64; longs];
         for (index, value) in values {
@@ -1160,10 +1156,10 @@ mod tests {
             let offset = (index % per_long) * bits;
             data[long] |= (*value << offset) as i64;
         }
-        Nbt::LongArray(data)
+        long_array_tag(&data)
     }
 
-    fn modern_with_biomes(biome_palette: Vec<&str>, biome_data: Nbt) -> Nbt {
+    fn modern_with_biomes<'a>(biome_palette: Vec<&'a str>, biome_data: Nbt<'a>) -> Nbt<'a> {
         Nbt::Compound(vec![
             ("xPos".into(), Nbt::Int(0)),
             ("zPos".into(), Nbt::Int(0)),

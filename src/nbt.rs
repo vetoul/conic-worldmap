@@ -1,12 +1,13 @@
 //! Minimal NBT (Named Binary Tag) reader.
 //!
-//! Only the parts needed to read Minecraft world data are implemented: a
-//! lossless reader that produces owned [`Nbt`] values. Big-endian byte order,
-//! as specified by the format.
+//! Read big-endian tags. Keep UTF-8 names and values in the input buffer.
+//! Modified UTF-8 sequences that need conversion own their decoded text.
+
+use std::borrow::Cow;
 
 /// A named binary tag value.
 #[derive(Debug, Clone)]
-pub enum Nbt {
+pub enum Nbt<'a> {
     Byte(i8),
     Short(i16),
     Int(i32),
@@ -14,16 +15,18 @@ pub enum Nbt {
     Float(f32),
     Double(f64),
     ByteArray(Vec<u8>),
-    String(String),
-    List(Vec<Nbt>),
-    Compound(Vec<(String, Nbt)>),
+    String(Cow<'a, str>),
+    List(Vec<Nbt<'a>>),
+    Compound(Vec<(Cow<'a, str>, Nbt<'a>)>),
     IntArray(Vec<i32>),
-    LongArray(Vec<i64>),
+    // Keep wire order until the consumer chooses signed heights or unsigned
+    // palette indices. No alignment or host byte order assumptions.
+    LongArray(Cow<'a, [[u8; 8]]>),
 }
 
-impl Nbt {
+impl<'a> Nbt<'a> {
     /// Looks up a child tag inside a compound.
-    pub fn get(&self, key: &str) -> Option<&Nbt> {
+    pub fn get(&self, key: &str) -> Option<&Nbt<'a>> {
         match self {
             Nbt::Compound(fields) => fields.iter().find(|(k, _)| k == key).map(|(_, v)| v),
             _ => None,
@@ -31,7 +34,7 @@ impl Nbt {
     }
 
     /// Returns this tag as a compound, or `None`.
-    pub fn as_compound(&self) -> Option<&[(String, Nbt)]> {
+    pub fn as_compound(&self) -> Option<&[(Cow<'a, str>, Nbt<'a>)]> {
         match self {
             Nbt::Compound(fields) => Some(fields),
             _ => None,
@@ -39,7 +42,7 @@ impl Nbt {
     }
 
     /// Returns this tag as a list, or `None`.
-    pub fn as_list(&self) -> Option<&[Nbt]> {
+    pub fn as_list(&self) -> Option<&[Nbt<'a>]> {
         match self {
             Nbt::List(items) => Some(items),
             _ => None,
@@ -71,7 +74,7 @@ impl Nbt {
         }
     }
 
-    pub fn as_long_array(&self) -> Option<&[i64]> {
+    pub fn as_long_array(&self) -> Option<&[[u8; 8]]> {
         match self {
             Nbt::LongArray(v) => Some(v),
             _ => None,
@@ -241,7 +244,7 @@ impl<'a> Reader<'a> {
         Ok(self.read_i64()? as u64)
     }
 
-    fn read_text(&mut self) -> Result<std::borrow::Cow<'a, str>, ParseError> {
+    fn read_text(&mut self) -> Result<Cow<'a, str>, ParseError> {
         let len = self.read_u16()? as usize;
         let bytes = self.read_bytes(len)?;
         // Java's DataOutput.writeUTF uses modified UTF-8 for NUL and
@@ -263,7 +266,7 @@ impl<'a> Reader<'a> {
         })
     }
 
-    fn read_value(&mut self, id: u8, projection: Projection) -> Result<Nbt, ParseError> {
+    fn read_value(&mut self, id: u8, projection: Projection) -> Result<Nbt<'a>, ParseError> {
         if self.depth >= 128 {
             return Err(ParseError::TooDeep);
         }
@@ -276,14 +279,7 @@ impl<'a> Reader<'a> {
             tag_id::FLOAT => Ok(Nbt::Float(self.read_f32()?)),
             tag_id::DOUBLE => Ok(Nbt::Double(self.read_f64()?)),
             tag_id::BYTE_ARRAY => Ok(Nbt::ByteArray(self.array_bytes(1, projection)?.to_vec())),
-            tag_id::STRING => {
-                let text = self.read_text()?;
-                Ok(Nbt::String(if projection == Projection::Discard {
-                    String::new()
-                } else {
-                    text.into_owned()
-                }))
-            }
+            tag_id::STRING => Ok(Nbt::String(self.read_text()?)),
             tag_id::LIST => self.read_list(projection),
             tag_id::COMPOUND => self.read_compound(projection),
             tag_id::INT_ARRAY => Ok(Nbt::IntArray(
@@ -295,22 +291,16 @@ impl<'a> Reader<'a> {
                     .map(i32::from_be_bytes)
                     .collect(),
             )),
-            tag_id::LONG_ARRAY => Ok(Nbt::LongArray(
-                self.array_bytes(8, projection)?
-                    .as_chunks::<8>()
-                    .0
-                    .iter()
-                    .copied()
-                    .map(i64::from_be_bytes)
-                    .collect(),
-            )),
+            tag_id::LONG_ARRAY => Ok(Nbt::LongArray(Cow::Borrowed(
+                self.array_bytes(8, projection)?.as_chunks::<8>().0,
+            ))),
             other => Err(ParseError::InvalidTagId(other)),
         };
         self.depth -= 1;
         value
     }
 
-    fn read_list(&mut self, projection: Projection) -> Result<Nbt, ParseError> {
+    fn read_list(&mut self, projection: Projection) -> Result<Nbt<'a>, ParseError> {
         let element_id = self.read_u8()?;
         let len = self.read_u32()? as usize;
         if len == 0 {
@@ -336,8 +326,8 @@ impl<'a> Reader<'a> {
         Ok(Nbt::List(items))
     }
 
-    fn read_compound(&mut self, projection: Projection) -> Result<Nbt, ParseError> {
-        let mut fields: Vec<(String, Nbt)> = Vec::new();
+    fn read_compound(&mut self, projection: Projection) -> Result<Nbt<'a>, ParseError> {
+        let mut fields = Vec::new();
         loop {
             let id = self.read_u8()?;
             if id == tag_id::END {
@@ -347,7 +337,13 @@ impl<'a> Reader<'a> {
             let field = projection.field(&name);
             let value = self.read_value(id, field)?;
             if field != Projection::Discard {
-                fields.push((name.into_owned(), value));
+                // A palette entry often has just a name. Avoid allocating
+                // room for four fields when its end tag is already next.
+                if fields.is_empty() && self.data.get(self.pos) == Some(&tag_id::END) {
+                    self.pos += 1;
+                    return Ok(Nbt::Compound(vec![(name, value)]));
+                }
+                fields.push((name, value));
             }
         }
     }
@@ -355,15 +351,15 @@ impl<'a> Reader<'a> {
 
 /// Reads a complete named NBT tree from `data`, returning the root tag and
 /// its name.
-pub fn read(data: &[u8]) -> Result<(String, Nbt), String> {
+pub fn read(data: &[u8]) -> Result<(String, Nbt<'_>), String> {
     read_projected(data, Projection::Full)
 }
 
-pub(crate) fn read_terrain(data: &[u8]) -> Result<Nbt, String> {
+pub(crate) fn read_terrain(data: &[u8]) -> Result<Nbt<'_>, String> {
     read_projected(data, Projection::Chunk).map(|(_, root)| root)
 }
 
-fn read_projected(data: &[u8], projection: Projection) -> Result<(String, Nbt), String> {
+fn read_projected(data: &[u8], projection: Projection) -> Result<(String, Nbt<'_>), String> {
     let mut r = Reader::new(data);
     let id = r.read_u8().map_err(|e| e.describe())?;
     if id != tag_id::COMPOUND {
@@ -377,6 +373,27 @@ fn read_projected(data: &[u8], projection: Projection) -> Result<(String, Nbt), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projected_names_text_and_unaligned_words_borrow_the_input() {
+        let bytes = b"\x0a\0\0\x08\0\x06status\0\x04full\x0c\0\x04Test\0\0\0\x01\xff\xff\xff\xff\xff\xff\xff\xfe\0";
+        let raw = read(bytes).unwrap().1;
+        let Some(
+            [(Cow::Borrowed("status"), Nbt::String(Cow::Borrowed("full"))), (Cow::Borrowed("Test"), Nbt::LongArray(Cow::Borrowed(words)))],
+        ) = raw.as_compound()
+        else {
+            panic!("plain fields should share input storage")
+        };
+        assert_eq!(words.len(), 1);
+        assert_eq!(i64::from_be_bytes(words[0]), -2);
+        let projected = read_terrain(bytes).unwrap();
+        assert!(matches!(
+            projected.as_compound(),
+            Some([(Cow::Borrowed("status"), Nbt::String(Cow::Borrowed("full")))])
+        ));
+        // A single surviving field cannot hide a truncated following tag.
+        assert!(read_terrain(&bytes[..18]).is_err());
+    }
 
     #[test]
     fn reads_java_modified_utf8_in_names_and_string_tags() {
@@ -450,7 +467,10 @@ mod tests {
             .unwrap()
             .get("WORLD_SURFACE")
             .unwrap();
-        assert_eq!(height.as_long_array().unwrap(), &[-123456789]);
+        assert_eq!(
+            height.as_long_array().unwrap(),
+            &[(-123456789i64).to_be_bytes()]
+        );
     }
 
     #[test]
