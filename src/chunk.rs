@@ -141,7 +141,13 @@ pub fn decode_block_index(data: &[u64], palette_len: usize, index: usize) -> Opt
     }
     let bits = match data.len() {
         0 => return (palette_len == 1).then_some(0),
-        256..=768 if data.len().is_multiple_of(64) => data.len() / 64,
+        // Four-bit sections fit one X row exactly in each word. This is
+        // the common case in air, water, and most surface sections.
+        256 => {
+            let id = ((data[index / 16] >> ((index % 16) * 4)) & 15) as usize;
+            return (palette_len <= 16 && id < palette_len).then_some(id);
+        }
+        320..=768 if data.len().is_multiple_of(64) => data.len() / 64,
         342 => 5,
         410 => 6,
         456 => 7,
@@ -289,6 +295,7 @@ impl Section {
     }
 
     /// Index into the block palette for a block at local coords.
+    #[inline]
     pub fn block_palette_index(&self, x: usize, y: usize, z: usize) -> Option<usize> {
         if x >= 16 || y >= 16 || z >= 16 {
             return None;
@@ -332,6 +339,7 @@ impl Section {
     }
 
     /// Pre-flattening block key `(block_id << 4) | data` at local coords.
+    #[inline]
     pub fn legacy_block_id(&self, x: usize, y: usize, z: usize) -> Option<u16> {
         if self.blocks.is_empty() {
             return None;
@@ -523,6 +531,7 @@ impl Chunk {
     /// Resolves a block position to its storage reference. This is the single
     /// place that knows how the era stores blocks; the renderer only matches
     /// on the returned reference.
+    #[inline]
     pub fn block_ref<'a>(
         &self,
         section: &'a Section,
@@ -796,6 +805,8 @@ mod tests {
         assert_eq!(decode_block_index(&[], 2, 0), None);
         assert_eq!(decode_block_index(&[0; 319], 17, 0), None);
         assert_eq!(decode_block_index(&[u64::MAX; 256], 15, 0), None);
+        assert_eq!(decode_block_index(&[0; 256], 17, 0), None);
+        assert_eq!(decode_block_index(&[u64::MAX; 256], 16, 4095), Some(15));
     }
 
     fn name(n: &str) -> Nbt {

@@ -11,6 +11,7 @@ use std::collections::HashMap;
 
 use crate::chunk::{BiomeRef, BlockRef, BlockState, Chunk};
 use crate::color::{apply_tint, BiomeDef, BlockDef, ColorTable, TintKind, UNKNOWN_BIOME};
+use crate::VerticalView;
 
 /// Block ids that hold nothing. Pre-flattening worlds store the numeric block
 /// id 0 instead, which [`scan`] checks separately.
@@ -78,127 +79,239 @@ pub(crate) fn scan<'a>(
     bx: usize,
     bz: usize,
 ) -> ScannedColumn<'a> {
-    scan_view(chunk, defs, table, bx, bz, crate::VerticalView::Surface)
+    Scanner::new(
+        chunk,
+        defs,
+        table,
+        VerticalView::Surface,
+        &crate::RenderOptions {
+            columns: true,
+            ..Default::default()
+        },
+    )
+    .at(bx, bz)
 }
 
-pub(crate) fn scan_view<'a>(
+/// Shared bounds and rendering settings for every column in one chunk.
+pub(crate) struct Scanner<'a, 'b> {
     chunk: &'a Chunk,
-    defs: &[Vec<BlockDef>],
-    table: &ColorTable,
-    bx: usize,
-    bz: usize,
-    view: crate::VerticalView,
-) -> ScannedColumn<'a> {
-    use crate::VerticalView;
-    let mut roof = false;
-    let mut gap = false;
-    let mut out = ScannedColumn::default();
-    // Mirrors the renderer's `water_depth` flag: set once a water block has
-    // been seen, so the surface color is taken from the first water block.
-    let mut under_water = false;
+    defs: &'b [Vec<BlockDef>],
+    table: &'b ColorTable,
+    view: VerticalView,
+    end: usize,
+    columns: bool,
+    floor: bool,
+    last_biome: Option<(&'a str, BiomeDef)>,
+}
 
-    'sections: for (section_index, section) in chunk.sections.iter().enumerate().rev() {
-        if !chunk.section_has_content(section) {
-            continue;
-        }
-        let section_defs = defs.get(section_index).map(Vec::as_slice).unwrap_or(&[]);
-
-        let base = section.y * 16;
-        let top = match view {
-            VerticalView::Surface => 15,
-            VerticalView::Below(max) | VerticalView::Caves(max) if max >= base => {
-                max.min(base + 15) - base
-            }
-            VerticalView::Layer(y) if (base..=base + 15).contains(&y) => y - base,
-            _ => continue,
-        } as usize;
-        // A section without indices repeats palette entry zero. One visit
-        // records the highest visible block, a cave gap or the water surface.
-        let uniform = section.blocks.is_empty() && section.block_data.is_empty();
-        let bottom = if uniform || matches!(view, VerticalView::Layer(_)) {
-            top
+impl<'a, 'b> Scanner<'a, 'b> {
+    pub(crate) fn new(
+        chunk: &'a Chunk,
+        defs: &'b [Vec<BlockDef>],
+        table: &'b ColorTable,
+        view: VerticalView,
+        options: &crate::RenderOptions,
+    ) -> Self {
+        // A transparent roof can still contribute to top_y in the column API.
+        // For pixels, discard only leading empty space. Interior gaps matter
+        // for caves and blocks below water can still affect the floor color.
+        let end = if options.columns {
+            chunk.sections.len()
         } else {
-            0
+            chunk
+                .sections
+                .iter()
+                .enumerate()
+                .rfind(|(i, section)| {
+                    let base = section.y * 16;
+                    let in_view = match view {
+                        VerticalView::Surface => true,
+                        VerticalView::Below(y) | VerticalView::Caves(y) => base <= y,
+                        VerticalView::Layer(y) => (base..=base + 15).contains(&y),
+                    };
+                    in_view
+                        && (!section.blocks.is_empty()
+                            || defs
+                                .get(*i)
+                                .is_some_and(|palette| palette.iter().any(|b| !b.transparent)))
+                })
+                .map_or(0, |(i, _)| i + 1)
         };
-        for cy in (bottom..=top).rev() {
-            let Some(reference) = chunk.block_ref(section, bx, cy, bz) else {
-                continue;
-            };
-            let def = match reference {
-                BlockRef::Palette(index, _) => match section_defs.get(index) {
-                    Some(def) => *def,
-                    None => continue,
-                },
-                BlockRef::Legacy(key) => table.resolve_legacy_block(key),
-            };
-            let y = section.y * 16 + cy as i32;
-
-            if out.top_y.is_none() && !is_air(reference) {
-                out.top_y = Some(y);
-            }
-            if matches!(view, VerticalView::Caves(_)) {
-                if def.transparent || def.foliage {
-                    gap |= roof;
-                    continue;
-                }
-                roof = true;
-                if !gap {
-                    continue;
-                }
-            }
-            // Only the first water block contributes biome and color.
-            if def.transparent || (def.water && under_water) {
-                continue;
-            }
-
-            let biome = chunk.biome_ref(section, bx, cy, bz, y);
-            let biome_def = biome_def(biome, table);
-            let color = resolve_color(&def, biome_def);
-            let waterlogged = is_waterlogged(reference);
-
-            if out.surface_y.is_none() {
-                out.surface_y = Some(y);
-                out.surface_color = color;
-                out.block_color = color;
-                out.water_y = y;
-                out.water = def.water || waterlogged;
-                match reference {
-                    BlockRef::Palette(_, state) => out.block = Some(state),
-                    BlockRef::Legacy(key) => out.legacy_block = Some(key),
-                }
-                match biome {
-                    Some(BiomeRef::Palette(name)) => out.biome = Some(name),
-                    Some(BiomeRef::LegacyId(id)) => out.legacy_biome = Some(id),
-                    None => {}
-                }
-            }
-
-            if def.water {
-                under_water = true;
-                continue;
-            }
-            if waterlogged {
-                out.surface_color = water_color(table, biome_def);
-                out.water = true;
-                out.floor_color = color;
-                out.floor_y = Some(y);
-                out.water_y = y;
-                out.terrain_y = y - 1;
-                out.water_depth = out.surface_y.map_or(0, |surface| depth(surface - y));
-                break 'sections;
-            }
-            out.floor_color = color;
-            out.floor_y = Some(y);
-            out.terrain_y = y;
-            out.water_depth = match out.surface_y {
-                Some(surface) if under_water => depth(surface - y),
-                _ => 0,
-            };
-            break 'sections;
+        Self {
+            chunk,
+            defs,
+            table,
+            view,
+            end,
+            columns: options.columns,
+            floor: options.columns || options.water,
+            last_biome: None,
         }
     }
 
-    out
+    pub(crate) fn is_empty(&self) -> bool {
+        self.end == 0
+    }
+
+    // Adjacent columns usually share a biome. Reuse its tint without
+    // searching the version-specific name table again for each pixel.
+    fn biome_def(&mut self, biome: Option<BiomeRef<'a>>) -> BiomeDef {
+        match biome {
+            Some(BiomeRef::Palette(name)) => match self.last_biome {
+                Some((last, def)) if last == name => def,
+                _ => {
+                    let def = self.table.biome(self.table.resolve_biome(name));
+                    self.last_biome = Some((name, def));
+                    def
+                }
+            },
+            Some(BiomeRef::LegacyId(id)) => self.table.legacy_biome(id),
+            None => self.table.biome(UNKNOWN_BIOME),
+        }
+    }
+
+    pub(crate) fn at(&mut self, bx: usize, bz: usize) -> ScannedColumn<'a> {
+        if self.columns {
+            self.scan::<true>(bx, bz)
+        } else {
+            self.scan::<false>(bx, bz)
+        }
+    }
+
+    fn scan<const COLUMNS: bool>(&mut self, bx: usize, bz: usize) -> ScannedColumn<'a> {
+        let Self {
+            chunk,
+            defs,
+            table,
+            view,
+            ..
+        } = *self;
+        let mut roof = false;
+        let mut gap = false;
+        let mut out = ScannedColumn::default();
+        // Mirrors the renderer's `water_depth` flag: set once a water block has
+        // been seen, so the surface color is taken from the first water block.
+        let mut under_water = false;
+
+        'sections: for (section_index, section) in
+            chunk.sections[..self.end].iter().enumerate().rev()
+        {
+            if !chunk.section_has_content(section) {
+                continue;
+            }
+            let section_defs = defs.get(section_index).map(Vec::as_slice).unwrap_or(&[]);
+
+            let base = section.y * 16;
+            let top = match view {
+                VerticalView::Surface => 15,
+                VerticalView::Below(max) | VerticalView::Caves(max) if max >= base => {
+                    max.min(base + 15) - base
+                }
+                VerticalView::Layer(y) if (base..=base + 15).contains(&y) => y - base,
+                _ => continue,
+            } as usize;
+            // A section without indices repeats palette entry zero. One visit
+            // records the highest visible block, a cave gap or the water surface.
+            let uniform = section.blocks.is_empty() && section.block_data.is_empty();
+            let bottom = if uniform || matches!(view, VerticalView::Layer(_)) {
+                top
+            } else {
+                0
+            };
+            for cy in (bottom..=top).rev() {
+                let Some(reference) = chunk.block_ref(section, bx, cy, bz) else {
+                    continue;
+                };
+                let def = match reference {
+                    BlockRef::Palette(index, _) => match section_defs.get(index) {
+                        Some(def) => *def,
+                        None => continue,
+                    },
+                    BlockRef::Legacy(key) => table.resolve_legacy_block(key),
+                };
+                let y = section.y * 16 + cy as i32;
+
+                if COLUMNS && out.top_y.is_none() && !is_air(reference) {
+                    out.top_y = Some(y);
+                }
+                if matches!(view, VerticalView::Caves(_)) {
+                    if def.transparent || def.foliage {
+                        gap |= roof;
+                        continue;
+                    }
+                    roof = true;
+                    if !gap {
+                        continue;
+                    }
+                }
+                // Only the first water block contributes biome and color.
+                if def.transparent || (def.water && under_water) {
+                    continue;
+                }
+
+                let waterlogged = self.floor && is_waterlogged(reference);
+                let need_tint = def.tint != TintKind::None || waterlogged;
+                let biome = if COLUMNS || need_tint {
+                    chunk.biome_ref(section, bx, cy, bz, y)
+                } else {
+                    None
+                };
+                let biome_def = if need_tint {
+                    self.biome_def(biome)
+                } else {
+                    BiomeDef::default()
+                };
+                let color = resolve_color(&def, biome_def);
+
+                if out.surface_y.is_none() {
+                    out.surface_y = Some(y);
+                    out.surface_color = color;
+                    out.block_color = color;
+                    out.water_y = y;
+                    if !self.floor {
+                        break 'sections;
+                    }
+                    if COLUMNS {
+                        out.water = def.water || waterlogged;
+                        match reference {
+                            BlockRef::Palette(_, state) => out.block = Some(state),
+                            BlockRef::Legacy(key) => out.legacy_block = Some(key),
+                        }
+                        match biome {
+                            Some(BiomeRef::Palette(name)) => out.biome = Some(name),
+                            Some(BiomeRef::LegacyId(id)) => out.legacy_biome = Some(id),
+                            None => {}
+                        }
+                    }
+                }
+
+                if def.water {
+                    under_water = true;
+                    continue;
+                }
+                if waterlogged {
+                    out.surface_color = water_color(table, biome_def);
+                    out.water = true;
+                    out.floor_color = color;
+                    out.floor_y = Some(y);
+                    out.water_y = y;
+                    out.terrain_y = y - 1;
+                    out.water_depth = out.surface_y.map_or(0, |surface| depth(surface - y));
+                    break 'sections;
+                }
+                out.floor_color = color;
+                out.floor_y = Some(y);
+                out.terrain_y = y;
+                out.water_depth = match out.surface_y {
+                    Some(surface) if under_water => depth(surface - y),
+                    _ => 0,
+                };
+                break 'sections;
+            }
+        }
+
+        out
+    }
 }
 
 /// Blocks of water between two heights, saturating at `u16::MAX`.
@@ -223,16 +336,6 @@ fn is_waterlogged(reference: BlockRef<'_>) -> bool {
             .iter()
             .any(|(key, value)| key == "waterlogged" && value == "true"),
         BlockRef::Legacy(_) => false,
-    }
-}
-
-/// Resolves the tint definition for a biome reference: by namespaced palette
-/// name (1.18+) or by numeric id (1.9-1.17).
-fn biome_def(biome: Option<BiomeRef<'_>>, table: &ColorTable) -> BiomeDef {
-    match biome {
-        Some(BiomeRef::Palette(name)) => table.biome(table.resolve_biome(name)),
-        Some(BiomeRef::LegacyId(id)) => table.legacy_biome(id),
-        None => table.biome(UNKNOWN_BIOME),
     }
 }
 
@@ -766,12 +869,126 @@ mod tests {
         let defs = crate::cache::resolve_sections(&explicit, &table);
         for y in (-50..=65).chain([i32::MIN, i32::MAX]) {
             for view in [Surface, Below(y), Caves(y), Layer(y)] {
+                let options = crate::RenderOptions {
+                    columns: true,
+                    ..Default::default()
+                };
                 assert_eq!(
-                    scan_view(&explicit, &defs, &table, 11, 15, view),
-                    scan_view(&uniform, &defs, &table, 11, 15, view),
+                    Scanner::new(&explicit, &defs, &table, view, &options).at(11, 15),
+                    Scanner::new(&uniform, &defs, &table, view, &options).at(11, 15),
                     "{view:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn pixels_match_detailed_columns_across_transparent_roofs_gaps_and_water() {
+        use crate::VerticalView::*;
+        let table = table();
+        let mut stairs = state("minecraft:oak_stairs");
+        stairs
+            .properties
+            .push(("waterlogged".into(), "true".into()));
+        let chunk = chunk(vec![
+            section(-2, &[state("minecraft:grass_block")], |_, _, _| 0),
+            section(-1, &[state("minecraft:air")], |_, _, _| 0),
+            section(
+                0,
+                &[
+                    state("minecraft:air"),
+                    state("minecraft:stone"),
+                    state("minecraft:water"),
+                    stairs,
+                ],
+                |x, y, z| {
+                    if y > (x + z) % 16 {
+                        0
+                    } else {
+                        (x % 4) as u64
+                    }
+                },
+            ),
+            section(1, &[state("minecraft:glass")], |_, _, _| 0),
+            section(2, &[state("minecraft:air")], |_, _, _| 0),
+        ]);
+        let defs = crate::cache::resolve_sections(&chunk, &table);
+        let detailed = crate::RenderOptions {
+            columns: true,
+            ..Default::default()
+        };
+        let surface = Scanner::new(&chunk, &defs, &table, Surface, &detailed).at(2, 0);
+        assert_eq!(surface.top_y, Some(31));
+        assert_eq!(surface.surface_y, Some(2));
+        assert_eq!(surface.floor_y, Some(-17));
+        for view in [
+            Surface,
+            Below(9),
+            Below(-1),
+            Layer(31),
+            Layer(2),
+            Layer(-20),
+            Caves(64),
+        ] {
+            let mut full = Scanner::new(&chunk, &defs, &table, view, &detailed);
+            for water in [true, false] {
+                let options = crate::RenderOptions {
+                    columns: false,
+                    water,
+                    ..detailed
+                };
+                let mut pixels = Scanner::new(&chunk, &defs, &table, view, &options);
+                if view == Layer(31) {
+                    assert!(pixels.is_empty());
+                    assert!(!full.is_empty());
+                }
+                for z in 0..16 {
+                    for x in 0..16 {
+                        let a = full.at(x, z);
+                        let b = pixels.at(x, z);
+                        assert_eq!(
+                            (a.surface_y, a.block_color),
+                            (b.surface_y, b.block_color),
+                            "{view:?} at {x},{z}"
+                        );
+                        if water {
+                            assert_eq!(
+                                (a.surface_color, a.floor_color, a.water_y, a.terrain_y),
+                                (b.surface_color, b.floor_color, b.water_y, b.terrain_y),
+                                "{view:?} at {x},{z}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn adjacent_columns_keep_their_own_tint_across_biome_boundaries() {
+        let mut table = table();
+        table.biomes.push((
+            "minecraft:swamp".into(),
+            BiomeDef {
+                grass: 0x6a7039,
+                ..Default::default()
+            },
+        ));
+        let mut grass = section(0, &[state("minecraft:grass_block")], |_, _, _| 0);
+        grass.biome_palette.push("minecraft:swamp".into());
+        grass.biome_data = vec![0xaaaa_aaaa_aaaa_aaaa];
+        let chunk = chunk(vec![grass]);
+        let defs = crate::cache::resolve_sections(&chunk, &table);
+        let mut scanner = Scanner::new(
+            &chunk,
+            &defs,
+            &table,
+            VerticalView::Surface,
+            &Default::default(),
+        );
+        for x in (0..16).chain((0..16).rev()) {
+            let tint = table.biomes[(x / 4) % 2].1.grass;
+            assert_eq!(scanner.at(x, 0).surface_color, apply_tint(0x939393, tint));
         }
     }
 
@@ -930,6 +1147,16 @@ mod tests {
         assert_eq!(scanned.biome, None);
         assert_eq!(scanned.block, None);
         assert_eq!(scanned.legacy_block, Some(1 << 4));
+        let pixel = Scanner::new(
+            &chunk,
+            &[],
+            &table,
+            VerticalView::Surface,
+            &Default::default(),
+        )
+        .at(0, 0);
+        assert_eq!(pixel.surface_y, scanned.surface_y);
+        assert_eq!(pixel.surface_color, scanned.surface_color);
         assert_eq!(scanned.surface_color, 0x7f7f7f);
     }
 

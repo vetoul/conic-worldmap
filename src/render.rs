@@ -472,6 +472,10 @@ fn draw_chunk(
     stride: usize,
     buffers: &mut Buffers,
 ) {
+    let mut scanner = column::Scanner::new(chunk, defs, table, view, options);
+    if scanner.is_empty() {
+        return;
+    }
     let px0 = chunk.x * 16 - min_x;
     let pz0 = chunk.z * 16 - min_z;
 
@@ -489,7 +493,7 @@ fn draw_chunk(
                 continue;
             }
             let index = z * w + px as usize;
-            let scanned = column::scan_view(chunk, defs, table, bx as usize, bz as usize, view);
+            let scanned = scanner.at(bx as usize, bz as usize);
 
             if let Some(y) = scanned.surface_y {
                 buffers.surface[index] = OPAQUE
