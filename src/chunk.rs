@@ -1,8 +1,8 @@
 //! Parsed chunk representation and palette-index decoding.
 //!
 //! Mirrors MCA Selector's chunk renderers for three eras:
-//! - `ChunkRenderer_21w43a` for Minecraft 1.18+ (root-level `sections` with
-//!   `block_states`/`biomes` palettes),
+//! - `ChunkRenderer_21w37a`/`21w43a` for Minecraft 1.18+ (`block_states` and
+//!   `biomes` palettes, initially under `Level.Sections`, then root `sections`),
 //! - `ChunkRenderer_20w17a`/`21w15a` for 1.13-1.17 (`Level.Sections` with
 //!   `Palette`/`BlockStates` plus chunk-level `Level.Biomes` integer ids),
 //! - `ChunkRenderer_15w32a` for 1.9-1.12 (`Level.Sections` with `Blocks`/
@@ -19,8 +19,7 @@ use crate::nbt::Nbt;
 /// Which chunk format a chunk was stored in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChunkFormat {
-    /// Minecraft 1.18+ (`21w43a`): root-level `sections` carrying per-section
-    /// `block_states` and `biomes` palettes.
+    /// Minecraft 1.18+ (from `21w37a`): per-section block and biome palettes.
     Modern,
     /// Minecraft 1.13-1.17: `Level.Sections` with `Palette`/`BlockStates`,
     /// chunk-level `Level.Biomes` numeric ids.
@@ -384,7 +383,7 @@ impl Chunk {
     /// Parses a chunk from its root NBT compound, auto-detecting the format.
     pub fn parse(root: &Nbt) -> Result<Chunk, WorldError> {
         if let Some(sections) = root.get("sections").and_then(|s| s.as_list()) {
-            return Self::parse_modern(root, sections);
+            return Self::parse_modern(root, None, sections);
         }
         if let Some(level) = root.get("Level") {
             if let Some(sections) = level.get("Sections").and_then(|s| s.as_list()) {
@@ -394,13 +393,19 @@ impl Chunk {
         Err(WorldError::Nbt("chunk format not recognized".to_string()))
     }
 
-    /// 1.18+ (`21w43a`) format: sections in the root compound.
-    fn parse_modern(root: &Nbt, sections: &[Nbt]) -> Result<Chunk, WorldError> {
-        let (x, z) = chunk_coords(root, None)?;
-        let y_min = root
-            .get("yPos")
-            .and_then(|n| n.as_i32())
-            .ok_or_else(|| WorldError::Nbt("chunk missing yPos".to_string()))?;
+    fn parse_modern(
+        root: &Nbt,
+        level: Option<&Nbt>,
+        sections: &[Nbt],
+    ) -> Result<Chunk, WorldError> {
+        let (x, z) = chunk_coords(root, level)?;
+        let y_min = match level.unwrap_or(root).get("yPos") {
+            // Match the 21w37a renderer for snapshots without an explicit origin.
+            None if level.is_some() => -4,
+            tag => tag
+                .and_then(Nbt::as_i32)
+                .ok_or_else(|| WorldError::Nbt("missing or invalid yPos".into()))?,
+        };
 
         if !(-2048..=2048).contains(&y_min)
             || sections.iter().any(|s| {
@@ -438,15 +443,26 @@ impl Chunk {
         })
     }
 
-    /// 1.9-1.17 formats: sections nested under `Level`, biomes at chunk level.
+    /// Sections nested under `Level`, including the first 1.18 snapshots.
     fn parse_old(root: &Nbt, level: &Nbt, sections: &[Nbt]) -> Result<Chunk, WorldError> {
-        let (x, z) = chunk_coords(root, Some(level))?;
-
         let has_palette = sections
             .iter()
             .any(|s| s.get("Palette").is_some() || s.get("BlockStates").is_some());
         let has_blocks = sections.iter().any(|s| s.get("Blocks").is_some());
 
+        // 21w37a introduced per-section biomes before 21w43a moved the
+        // section list to the root. The old 0..16 range clips both ends.
+        if !has_palette
+            && !has_blocks
+            && level.get("Biomes").is_none()
+            && sections
+                .iter()
+                .any(|s| s.get("block_states").is_some() || s.get("biomes").is_some())
+        {
+            return Self::parse_modern(root, Some(level), sections);
+        }
+
+        let (x, z) = chunk_coords(root, Some(level))?;
         let format = if has_palette {
             ChunkFormat::Palette
         } else if has_blocks {
@@ -1051,6 +1067,60 @@ mod tests {
 
         let biomes = chunk.legacy_biomes.as_ref().unwrap();
         assert_eq!(biomes.biome_id(7, 3, 0), 9);
+    }
+
+    #[test]
+    fn wrapped_section_palettes_span_the_whole_dimension() {
+        let section = |y| {
+            Nbt::Compound(vec![
+                ("Y".into(), Nbt::Byte(y)),
+                (
+                    "block_states".into(),
+                    Nbt::Compound(vec![(
+                        "palette".into(),
+                        Nbt::List(vec![name("minecraft:grass_block")]),
+                    )]),
+                ),
+                (
+                    "biomes".into(),
+                    Nbt::Compound(vec![(
+                        "palette".into(),
+                        Nbt::List(vec![Nbt::String("minecraft:swamp".into())]),
+                    )]),
+                ),
+            ])
+        };
+        for (version, origin) in [(2834, None), (2838, Some(-8)), (2841, Some(0))] {
+            let bottom = origin.unwrap_or(-4);
+            let mut level = vec![
+                ("xPos".into(), Nbt::Int(-23)),
+                ("zPos".into(), Nbt::Int(5)),
+                (
+                    "Sections".into(),
+                    Nbt::List(vec![section(19), section(bottom), section(bottom - 1)]),
+                ),
+            ];
+            if let Some(y) = origin {
+                level.push(("yPos".into(), Nbt::Int(i32::from(y))));
+            }
+            let root = Nbt::Compound(vec![
+                ("DataVersion".into(), Nbt::Int(version)),
+                ("Level".into(), Nbt::Compound(level)),
+            ]);
+            let chunk = Chunk::parse(&root).unwrap();
+            assert_eq!(chunk.format, ChunkFormat::Modern);
+            assert_eq!((chunk.x, chunk.z), (-23, 5));
+            assert_eq!(chunk.y_min, i32::from(bottom));
+            assert_eq!(chunk.top_y(), 320);
+            assert_eq!(chunk.sections.len(), (20 - bottom) as usize);
+            assert!(!chunk.section_has_content(&chunk.sections[1]));
+            for index in [0, chunk.sections.len() - 1] {
+                let row = &chunk.sections[index];
+                assert_eq!(row.y, chunk.y_min + index as i32);
+                assert_eq!(row.block_palette[0].name, "minecraft:grass_block");
+                assert_eq!(row.biome_palette, ["minecraft:swamp"]);
+            }
+        }
     }
 
     #[test]
