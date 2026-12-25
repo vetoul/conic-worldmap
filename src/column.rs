@@ -99,6 +99,7 @@ pub(crate) struct Scanner<'a, 'b> {
     table: &'b ColorTable,
     view: VerticalView,
     end: usize,
+    row_top: [u8; 16],
     columns: bool,
     floor: bool,
     last_biome: Option<(&'a str, BiomeDef)>,
@@ -143,6 +144,7 @@ impl<'a, 'b> Scanner<'a, 'b> {
             table,
             view,
             end,
+            row_top: [15; 16],
             columns: options.columns,
             floor: options.columns || options.water,
             last_biome: None,
@@ -151,6 +153,35 @@ impl<'a, 'b> Scanner<'a, 'b> {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.end == 0
+    }
+
+    // With four-bit palette indices each u64 covers an entire X row.
+    // Bound all sixteen vertical scans with one comparison per layer of
+    // clear sky. A single different nibble keeps that row for normal
+    // scanning, including water, malformed indices and transparent roofs.
+    pub(crate) fn skip_clear_rows(&mut self) {
+        if self.columns || !matches!(self.view, VerticalView::Surface | VerticalView::Below(_)) {
+            return;
+        }
+        let Some(i) = self.end.checked_sub(1) else {
+            return;
+        };
+        let section = &self.chunk.sections[i];
+        if !section.blocks.is_empty() || section.block_data.len() != 256 {
+            return;
+        }
+        let Some(palette) = self.defs.get(i) else {
+            return;
+        };
+        let Some(clear) = palette.iter().take(16).position(|d| d.transparent) else {
+            return;
+        };
+        let repeated = clear as u64 * 0x1111_1111_1111_1111;
+        for (z, top) in self.row_top.iter_mut().enumerate() {
+            while *top > 0 && section.block_data[usize::from(*top) * 16 + z] == repeated {
+                *top -= 1;
+            }
+        }
     }
 
     // Adjacent columns usually share a biome. Reuse its tint without
@@ -210,6 +241,11 @@ impl<'a, 'b> Scanner<'a, 'b> {
                 VerticalView::Layer(y) if (base..=base + 15).contains(&y) => y - base,
                 _ => continue,
             } as usize;
+            let top = if !COLUMNS && section_index + 1 == self.end {
+                top.min(usize::from(self.row_top[bz]))
+            } else {
+                top
+            };
             // A section without indices repeats palette entry zero. One visit
             // records the highest visible block, a cave gap or the water surface.
             let uniform = section.blocks.is_empty() && section.block_data.is_empty();
@@ -878,6 +914,56 @@ mod tests {
                     Scanner::new(&uniform, &defs, &table, view, &options).at(11, 15),
                     "{view:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn clear_rows_only_bound_the_first_section_of_pixel_scans() {
+        use crate::VerticalView::*;
+        let table = table();
+        let ground = section(-1, &[state("minecraft:stone")], |_, _, _| 0);
+        let sky = section(
+            0,
+            &[
+                state("minecraft:stone"),
+                state("minecraft:glass"),
+                state("minecraft:water"),
+            ],
+            |x, y, z| {
+                if x == 15 && y == z && z != 0 {
+                    if z % 2 == 0 {
+                        2
+                    } else {
+                        0
+                    }
+                } else {
+                    1
+                }
+            },
+        );
+        let chunk = chunk(vec![ground, sky]);
+        let defs = crate::cache::resolve_sections(&chunk, &table);
+        for view in [Surface, Below(7), Layer(10), Caves(15)] {
+            for columns in [false, true] {
+                let options = crate::RenderOptions {
+                    columns,
+                    ..Default::default()
+                };
+                let mut reference = Scanner::new(&chunk, &defs, &table, view, &options);
+                let mut bounded = Scanner::new(&chunk, &defs, &table, view, &options);
+                bounded.skip_clear_rows();
+                let expected = if !columns && matches!(view, Surface | Below(_)) {
+                    std::array::from_fn(|z| z as u8)
+                } else {
+                    [15; 16]
+                };
+                assert_eq!(bounded.row_top, expected);
+                for z in 0..16 {
+                    for x in 0..16 {
+                        assert_eq!(bounded.at(x, z), reference.at(x, z), "{view:?} at {x},{z}");
+                    }
+                }
             }
         }
     }

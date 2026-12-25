@@ -476,6 +476,9 @@ fn draw_chunk(
     if scanner.is_empty() {
         return;
     }
+    if stride <= 2 {
+        scanner.skip_clear_rows();
+    }
     let px0 = chunk.x * 16 - min_x;
     let pz0 = chunk.z * 16 - min_z;
 
