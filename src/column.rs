@@ -789,27 +789,7 @@ mod tests {
 
     /// A pre-flattening table: numeric ids for blocks and biomes.
     fn legacy_table() -> ColorTable {
-        let mut legacy_blocks = HashMap::new();
-        legacy_blocks.insert(1 << 4, def(0x7f7f7f, TintKind::None, false, false));
-        legacy_blocks.insert(0, def(0, TintKind::None, true, false));
-        let mut legacy_biomes: Vec<Option<BiomeDef>> = (0..256).map(|_| None).collect();
-        legacy_biomes[2] = Some(BiomeDef {
-            grass: 0xbfb755,
-            foliage: 0xaea42a,
-            water: 0x3f76e4,
-            dry_foliage: 0,
-        });
-        ColorTable {
-            blocks: HashMap::new(),
-            transparent: Vec::new(),
-            water: Vec::new(),
-            foliage: Vec::new(),
-            biomes: Vec::new(),
-            known: HashSet::new(),
-            legacy_biomes: Some(legacy_biomes),
-            legacy_blocks: Some(legacy_blocks),
-            id: ColorTable::next_id(),
-        }
+        ColorTable::load_pre_flattening("0;0;000000\n1;0;7f7f7f", "2;bfb755;aea42a;3f76e4").unwrap()
     }
 
     /// Builds a 1.18+ section with a small palette (4 bits per index) and

@@ -31,6 +31,16 @@ pub struct BlockDef {
     pub foliage: bool,
 }
 
+// Missing numeric block states render opaque black. Use the same value
+// both for gaps within a metadata row and for absent rows.
+pub(crate) const UNKNOWN_LEGACY_BLOCK: BlockDef = BlockDef {
+    color: 0,
+    tint: TintKind::None,
+    transparent: false,
+    water: false,
+    foliage: false,
+};
+
 /// Tint colors of a single biome.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BiomeDef {
@@ -114,8 +124,8 @@ pub struct ColorTable {
     /// ids instead of namespaced names). Indexed by biome id, `None` = no tint
     /// data for that id.
     pub(crate) legacy_biomes: Option<Vec<Option<BiomeDef>>>,
-    /// Pre-flattening (1.9-1.12) block colors keyed by `(block_id << 4) | data`.
-    pub(crate) legacy_blocks: Option<HashMap<u16, BlockDef>>,
+    /// Pre-flattening block colors indexed by numeric ID, then metadata.
+    pub(crate) legacy_blocks: Option<Vec<Box<[BlockDef]>>>,
     /// Monotonic identity, used by the chunk cache to invalidate resolved
     /// palette colors when the active table changes.
     pub(crate) id: u64,
@@ -219,16 +229,12 @@ impl ColorTable {
     /// render block (1.9-1.12 worlds). Unknown keys render opaque black,
     /// matching MCA Selector's fallback.
     pub fn resolve_legacy_block(&self, key: u16) -> BlockDef {
-        match self.legacy_blocks.as_ref().and_then(|m| m.get(&key)) {
-            Some(def) => *def,
-            None => BlockDef {
-                color: 0,
-                tint: TintKind::None,
-                transparent: false,
-                water: false,
-                foliage: false,
-            },
-        }
+        self.legacy_blocks
+            .as_ref()
+            .and_then(|rows| rows.get(usize::from(key >> 4)))
+            .and_then(|row| row.get(usize::from(key & 15)))
+            .copied()
+            .unwrap_or(UNKNOWN_LEGACY_BLOCK)
     }
 
     /// Number of registered biomes.
@@ -256,6 +262,37 @@ fn canonical_when(properties: &[(&str, &str)], keys: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numeric_colors_keep_metadata_gaps_overrides_and_extended_ids() {
+        let table = ColorTable::load_pre_flattening(
+            "0;0;000000\n2;15;123456\n2;1;111111\n2;1;abcdef\n9;2;445566\n4095;15;778899",
+            "",
+        )
+        .unwrap();
+        for key in 0..=u16::MAX {
+            let block = table.resolve_legacy_block(key);
+            let (color, tint, transparent, water) = match key {
+                0 => (0, TintKind::None, true, false),
+                0x21 => (0xabcdef, TintKind::Grass, false, false),
+                0x2f => (0x123456, TintKind::Grass, false, false),
+                0x92 => (0x445566, TintKind::Water, false, true),
+                0xffff => (0x778899, TintKind::None, false, false),
+                _ => (0, TintKind::None, false, false),
+            };
+            assert_eq!(
+                (
+                    block.color,
+                    block.tint,
+                    block.transparent,
+                    block.water,
+                    block.foliage
+                ),
+                (color, tint, transparent, water, false),
+                "legacy key {key:#06x}"
+            );
+        }
+    }
 
     #[test]
     fn apply_tint_matches_vanilla() {

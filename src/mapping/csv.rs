@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::color::{BiomeDef, BlockDef, ColorTable, TintKind};
+use crate::color::{BiomeDef, BlockDef, ColorTable, TintKind, UNKNOWN_LEGACY_BLOCK};
 use crate::error::WorldError;
 
 // Pre-flattening block ids that receive a biome tint, from MCA Selector's
@@ -23,7 +23,9 @@ impl ColorTable {
         colors_csv: &str,
         biome_csv: &str,
     ) -> Result<ColorTable, WorldError> {
-        let mut legacy_blocks = HashMap::new();
+        // Allocate only as many metadata entries as each ID needs. For
+        // sparse 12-bit IDs the intervening empty rows own no storage.
+        let mut rows: Vec<Vec<BlockDef>> = Vec::new();
         for (line_no, line) in colors_csv.lines().enumerate() {
             let mut fields = line.split(';');
             let id = parse_csv_u16(fields.next(), "block id", line_no)?;
@@ -50,7 +52,17 @@ impl ColorTable {
                 water: LEGACY_WATER_IDS.contains(&id),
                 foliage: LEGACY_FOLIAGE_IDS.contains(&id),
             };
-            legacy_blocks.insert((id << 4) | data, def);
+            let key = (id << 4) | data;
+            let id = usize::from(key >> 4);
+            let meta = usize::from(key & 15);
+            if id >= rows.len() {
+                rows.resize_with(id + 1, Vec::new);
+            }
+            let row = &mut rows[id];
+            if meta >= row.len() {
+                row.resize(meta + 1, UNKNOWN_LEGACY_BLOCK);
+            }
+            row[meta] = def;
         }
 
         let mut legacy_biomes: Vec<Option<BiomeDef>> = (0..256).map(|_| None).collect();
@@ -71,7 +83,7 @@ impl ColorTable {
             biomes: Vec::new(),
             known: HashSet::new(),
             legacy_biomes: Some(legacy_biomes),
-            legacy_blocks: Some(legacy_blocks),
+            legacy_blocks: Some(rows.into_iter().map(Vec::into_boxed_slice).collect()),
             id: ColorTable::next_id(),
         })
     }
