@@ -60,8 +60,9 @@ pub use column::{Column, ColumnData, ColumnInfo};
 pub use error::WorldError;
 pub use level::LevelInfo;
 pub use render::{
-    render_streamed, render_streamed_in_order, render_streamed_levels, render_streamed_with_errors,
-    RenderOptions, RenderRequest, RenderResult, VerticalView, UNPARSED_PALETTE_ENTRY,
+    render_prepared, render_streamed, render_streamed_in_order, render_streamed_levels,
+    render_streamed_recording, render_streamed_with_errors, PreparedChunk, RenderOptions,
+    RenderRequest, RenderResult, VerticalView, UNPARSED_PALETTE_ENTRY,
 };
 
 /// The oldest world `DataVersion` this build was checked against: Minecraft

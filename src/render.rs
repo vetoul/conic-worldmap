@@ -110,12 +110,13 @@ pub fn render(
         options,
         VerticalView::Surface,
         &[1],
-        chunk_coordinates(request),
-        |x, z| {
+        chunk_coordinates(request).map(|(x, z)| (x, z, ())),
+        |x, z, ()| {
             Ok(cache
                 .chunk_resolved(x, z, table)
                 .map(|(chunk, defs)| (chunk, defs, table)))
         },
+        |_, _, _| {},
     )?
     .remove(0))
 }
@@ -204,9 +205,129 @@ pub fn render_streamed_with_errors(
     view: VerticalView,
     levels: &[usize],
     coordinates: impl IntoIterator<Item = (i32, i32)>,
+    read: impl FnMut(i32, i32, &mut Vec<u8>) -> Result<bool, WorldError>,
+    on_error: impl FnMut(i32, i32, WorldError) -> Result<(), WorldError>,
+) -> Result<Vec<RenderResult>, WorldError> {
+    render_streamed_recording(
+        data_version,
+        request,
+        options,
+        view,
+        levels,
+        coordinates,
+        read,
+        on_error,
+        |_| {},
+    )
+}
+
+/// Terrain and resolved block colors for another view of the same chunk.
+/// Does not contain entities, lighting, or the original NBT. For drawing only.
+pub struct PreparedChunk {
+    chunk: Chunk,
+    defs: Vec<Vec<BlockDef>>,
+    table: &'static ColorTable,
+}
+
+impl PreparedChunk {
+    /// Heap capacity owned by this chunk, excluding the inline value, allocator
+    /// bookkeeping and shared static color tables. Add the backing capacity of
+    /// your collection separately when bounding a cache.
+    pub fn heap_bytes(&self) -> usize {
+        use crate::chunk::LegacyBiomes;
+        fn bytes<T>(v: &Vec<T>) -> usize {
+            v.capacity() * std::mem::size_of::<T>()
+        }
+        let mut n = bytes(&self.chunk.sections)
+            + bytes(&self.defs)
+            + self.defs.iter().map(bytes).sum::<usize>();
+        n += match &self.chunk.legacy_biomes {
+            Some(LegacyBiomes::Columns(v)) => bytes(v),
+            Some(LegacyBiomes::Grid(v)) => bytes(v),
+            None => 0,
+        };
+        for s in &self.chunk.sections {
+            n += bytes(&s.block_palette)
+                + bytes(&s.block_data)
+                + bytes(&s.biome_palette)
+                + bytes(&s.biome_data)
+                + bytes(&s.blocks)
+                + bytes(&s.data)
+                + s.add.as_deref().map_or(0, std::mem::size_of_val)
+                + s.biome_palette.iter().map(String::capacity).sum::<usize>();
+            for state in &s.block_palette {
+                n += state.name.capacity() + bytes(&state.properties);
+                for (k, v) in &state.properties {
+                    n += k.capacity() + v.capacity();
+                }
+            }
+        }
+        n
+    }
+}
+
+/// Render a stream and hand each drawn chunk to the caller by value, without
+/// cloning it. The caller controls retention and must discard incomplete or
+/// stale batches. As with streamed reads, omitted chunks remain transparent.
+#[allow(clippy::too_many_arguments)]
+pub fn render_streamed_recording(
+    data_version: i32,
+    request: &RenderRequest,
+    options: &RenderOptions,
+    view: VerticalView,
+    levels: &[usize],
+    coordinates: impl IntoIterator<Item = (i32, i32)>,
     mut read: impl FnMut(i32, i32, &mut Vec<u8>) -> Result<bool, WorldError>,
     mut on_error: impl FnMut(i32, i32, WorldError) -> Result<(), WorldError>,
+    mut retain: impl FnMut(PreparedChunk),
 ) -> Result<Vec<RenderResult>, WorldError> {
+    validate_levels(request, options, levels)?;
+    let mut raw = Vec::new();
+    render_with(
+        request,
+        options,
+        view,
+        levels,
+        coordinates.into_iter().map(|(x, z)| (x, z, ())),
+        |x, z, ()| {
+            resolve_streamed(data_version, x, z, &mut raw, &mut read).or_else(|err| {
+                if matches!(err, WorldError::Color(_)) {
+                    return Err(err);
+                }
+                on_error(x, z, err)?;
+                Ok(None)
+            })
+        },
+        |chunk, defs, table| retain(PreparedChunk { chunk, defs, table }),
+    )
+}
+
+/// Draw a different view of previously prepared terrain. No I/O, decompression
+/// or palette resolution is performed. Supply each visible chunk at most once.
+pub fn render_prepared<'a>(
+    request: &RenderRequest,
+    options: &RenderOptions,
+    view: VerticalView,
+    levels: &[usize],
+    chunks: impl IntoIterator<Item = &'a PreparedChunk>,
+) -> Result<Vec<RenderResult>, WorldError> {
+    validate_levels(request, options, levels)?;
+    render_with(
+        request,
+        options,
+        view,
+        levels,
+        chunks.into_iter().map(|c| (c.chunk.x, c.chunk.z, c)),
+        |_, _, c| Ok(Some((&c.chunk, &c.defs, c.table))),
+        |_, _, _| {},
+    )
+}
+
+fn validate_levels(
+    request: &RenderRequest,
+    options: &RenderOptions,
+    levels: &[usize],
+) -> Result<(), WorldError> {
     if levels.is_empty()
         || levels.iter().any(|&level| {
             !level.is_power_of_two()
@@ -221,50 +342,51 @@ pub fn render_streamed_with_errors(
             "invalid render levels or column settings".into(),
         ));
     }
-    let mut raw = Vec::new();
-    render_with(request, options, view, levels, coordinates, |x, z| {
-        let mut resolve = || {
-            raw.clear();
-            if !read(x, z, &mut raw)? {
-                return Ok(None);
-            }
-            let root = crate::nbt::read_terrain(&raw).map_err(WorldError::Nbt)?;
-            let level = root.get("Level").unwrap_or(&root);
-            if level.get("sections").is_none() && level.get("Sections").is_none() {
-                return Ok(None);
-            }
-            let version = match root.get("DataVersion") {
-                Some(value) => value
-                    .as_i32()
-                    .ok_or_else(|| WorldError::Nbt("invalid DataVersion".into()))?,
-                None => data_version,
-            };
-            let table = crate::mapping::embedded::table(version)?;
-            let mut chunk = Chunk::parse(&root)?;
-            chunk.x = x;
-            chunk.z = z;
-            let defs = crate::cache::resolve_sections(&chunk, table);
-            Ok(Some((chunk, defs, table)))
-        };
-        resolve().or_else(|err| {
-            if matches!(err, WorldError::Color(_)) {
-                return Err(err);
-            }
-            on_error(x, z, err)?;
-            Ok(None)
-        })
-    })
+    Ok(())
+}
+
+type Resolved = (Chunk, Vec<Vec<BlockDef>>, &'static ColorTable);
+
+fn resolve_streamed(
+    data_version: i32,
+    x: i32,
+    z: i32,
+    raw: &mut Vec<u8>,
+    read: &mut impl FnMut(i32, i32, &mut Vec<u8>) -> Result<bool, WorldError>,
+) -> Result<Option<Resolved>, WorldError> {
+    raw.clear();
+    if !read(x, z, raw)? {
+        return Ok(None);
+    }
+    let root = crate::nbt::read_terrain(raw).map_err(WorldError::Nbt)?;
+    let level = root.get("Level").unwrap_or(&root);
+    if level.get("sections").is_none() && level.get("Sections").is_none() {
+        return Ok(None);
+    }
+    let version = match root.get("DataVersion") {
+        Some(value) => value
+            .as_i32()
+            .ok_or_else(|| WorldError::Nbt("invalid DataVersion".into()))?,
+        None => data_version,
+    };
+    let table = crate::mapping::embedded::table(version)?;
+    let mut chunk = Chunk::parse(&root)?;
+    chunk.x = x;
+    chunk.z = z;
+    let defs = crate::cache::resolve_sections(&chunk, table);
+    Ok(Some((chunk, defs, table)))
 }
 
 // A cached render borrows through Arc. A streamed render owns its chunk
 // and palette directly, avoiding two reference-counted allocations per read.
-fn render_with<'a, C: Borrow<Chunk>, D: Borrow<Vec<Vec<BlockDef>>>>(
+fn render_with<'a, I, C: Borrow<Chunk>, D: Borrow<Vec<Vec<BlockDef>>>>(
     request: &RenderRequest,
     options: &RenderOptions,
     view: VerticalView,
     levels: &[usize],
-    coordinates: impl IntoIterator<Item = (i32, i32)>,
-    mut resolve: impl FnMut(i32, i32) -> Result<Option<(C, D, &'a ColorTable)>, WorldError>,
+    coordinates: impl IntoIterator<Item = (i32, i32, I)>,
+    mut resolve: impl FnMut(i32, i32, I) -> Result<Option<(C, D, &'a ColorTable)>, WorldError>,
+    mut retain: impl FnMut(C, D, &'a ColorTable),
 ) -> Result<Vec<RenderResult>, WorldError> {
     let stride = levels[0];
     let w = request.width as usize / stride;
@@ -293,16 +415,16 @@ fn render_with<'a, C: Borrow<Chunk>, D: Borrow<Vec<Vec<BlockDef>>>>(
     let max_cx = (max_x - 1) >> 4;
     let max_cz = (max_z - 1) >> 4;
 
-    for (chunk_x, chunk_z) in coordinates {
+    for (chunk_x, chunk_z, input) in coordinates {
         if !(min_cx..=max_cx).contains(&chunk_x) || !(min_cz..=max_cz).contains(&chunk_z) {
             return Err(WorldError::InvalidArgument(
                 "chunk outside render request".into(),
             ));
         }
-        let Some((chunk, defs, table)) = resolve(chunk_x, chunk_z)? else {
+        let Some((source, defs, table)) = resolve(chunk_x, chunk_z, input)? else {
             continue;
         };
-        let chunk = chunk.borrow();
+        let chunk = source.borrow();
         if chunk.sections.is_empty() {
             continue;
         }
@@ -320,6 +442,7 @@ fn render_with<'a, C: Borrow<Chunk>, D: Borrow<Vec<Vec<BlockDef>>>>(
             stride,
             &mut buffers,
         );
+        retain(source, defs, table);
     }
 
     let unknown_blocks = unknown_blocks.into_iter().collect::<Vec<_>>();
@@ -628,7 +751,8 @@ mod tests {
             ..RenderOptions::default()
         };
         for order in [[0, 1, 2], [2, 1, 0]] {
-            let images = render_streamed_in_order(
+            let mut chunks = Vec::new();
+            let images = render_streamed_recording(
                 5141,
                 &RenderRequest::new(24, 8, 48, 16),
                 &options,
@@ -654,8 +778,36 @@ mod tests {
                     raw.extend([0, 0, 0]);
                     Ok(true)
                 },
+                |_, _, e| Err(e),
+                |c| chunks.push(c),
             )
             .unwrap();
+            assert_eq!(chunks.len(), 3);
+            assert!(chunks.iter().all(|c| c.heap_bytes() > 0));
+            let request = RenderRequest::new(24, 8, 48, 16);
+            let again = render_prepared(
+                &request,
+                &options,
+                VerticalView::Layer(0),
+                &[1, 16],
+                &chunks,
+            )
+            .unwrap();
+            for (first, second) in images.iter().zip(again) {
+                assert_eq!(first.unknown_blocks, second.unknown_blocks);
+                assert_eq!(first.pixels, second.pixels);
+            }
+            assert!(
+                render_prepared(&request, &options, VerticalView::Surface, &[3], &chunks).is_err()
+            );
+            assert!(render_prepared(
+                &RenderRequest::new(8, 8, 16, 16),
+                &options,
+                VerticalView::Surface,
+                &[1],
+                &chunks
+            )
+            .is_err());
             // Unknown to 26.3, present in 26.4.1, fallback when absent.
             let colors = [[255u8; 4], [33, 78, 78, 255], [33, 78, 78, 255]];
             assert_eq!(images[1].pixels, colors.concat());
