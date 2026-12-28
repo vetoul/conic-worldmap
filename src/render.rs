@@ -1,10 +1,10 @@
 //! Top-down world rendering.
 //!
 //! Ports MCA Selector's chunk renderer (`ChunkRenderer_21w43a`) plus the
-//! post-processing shading/water pass from `TileImage.shade`. For every block
+//! water blending and slope shading from `TileImage.shade`. For every block
 //! column [`crate::column::scan`] walks down from the top section, finds the
 //! block that colors it and tracks the water surface; this module turns those
-//! scans into pixels and finally blends/shades the whole buffer.
+//! scans into RGBA pixels and applies slope shading at each output resolution.
 
 use std::borrow::Borrow;
 use std::collections::BTreeSet;
@@ -145,8 +145,9 @@ pub fn render_streamed(
     Ok(render_streamed_levels(data_version, request, options, view, &[1], read)?.remove(0))
 }
 
-/// Sample each requested block column once. Derive coarser grids from raw
-/// colors and heights before applying water and slope shading independently.
+/// Sample each requested block column and blend its water once. Derive
+/// coarser grids from the resulting colors and visible heights, then apply
+/// slope shading using each level's own neighbors.
 /// Levels are ascending powers of two (blocks per output pixel). Column data
 /// is available only for a single level at native resolution.
 pub fn render_streamed_levels(
@@ -169,8 +170,8 @@ pub fn render_streamed_levels(
 }
 
 /// Render the specified chunk coordinates in storage order. Each present
-/// coordinate should occur once. Omitted chunks remain transparent. Shading
-/// runs only after all the raw height and color samples are available.
+/// coordinate should occur once. Omitted chunks remain transparent. Slope
+/// shading runs after all visible heights are available.
 pub fn render_streamed_in_order(
     data_version: i32,
     request: &RenderRequest,
@@ -471,14 +472,8 @@ fn finish(
     unknown_blocks: Vec<String>,
 ) -> RenderResult {
     buffers.shade(w, h, options);
-    let mut pixels = Vec::with_capacity(w * h * 4);
-    for color in buffers.surface {
-        // ARGB to RGBA. Shading can turn a visible block completely black.
-        pixels.extend_from_slice(&color.rotate_left(8).to_be_bytes());
-    }
-
     RenderResult {
-        pixels,
+        pixels: buffers.pixels.into_flattened(),
         width: w,
         height: h,
         unknown_blocks,
@@ -486,37 +481,73 @@ fn finish(
     }
 }
 
-const OPAQUE: u32 = 0xff00_0000;
+// The final image uses only transparent and opaque alpha. A third value
+// marks dry pixels that still need neighboring heights before publication.
+const PENDING_SHADE: u8 = 1;
+const OPAQUE: u8 = u8::MAX;
 
-/// The buffers a render accumulates into: one entry per pixel, row-major.
+fn rgba(color: u32, alpha: u8) -> [u8; 4] {
+    let [_, r, g, b] = color.to_be_bytes();
+    [r, g, b, alpha]
+}
+
 struct Buffers {
-    /// ARGB. Only columns without a visible block have zero alpha.
-    surface: Vec<u32>,
-    /// Color of the terrain under any water.
-    floor: Vec<u32>,
-    /// Terrain height per column, used by the water/shade pass.
-    terrain_y: Vec<i32>,
-    /// Height of the visible surface for slope and altitude shading.
-    water_y: Vec<i32>,
-    /// Per-column data of the same grid, only when requested.
+    pixels: Vec<[u8; 4]>,
+    /// Visible heights for the slope pass, including the water surface.
+    heights: Vec<i32>,
     columns: Option<ColumnData>,
 }
 
 impl Buffers {
     fn new(w: usize, h: usize, min_x: i32, min_z: i32, options: &RenderOptions) -> Buffers {
-        let water_pixels = if options.water { w * h } else { 0 };
-        let heights = if options.water || options.shading {
-            w * h
-        } else {
-            0
-        };
         Buffers {
-            surface: vec![0u32; w * h],
-            floor: vec![0u32; water_pixels],
-            terrain_y: vec![0i32; water_pixels],
-            water_y: vec![0i32; heights],
+            pixels: vec![[0; 4]; w * h],
+            heights: vec![0; if options.shading { w * h } else { 0 }],
             columns: options.columns.then(|| ColumnData::new(min_x, min_z, w, h)),
         }
+    }
+
+    fn record(
+        &mut self,
+        index: usize,
+        scanned: &column::ScannedColumn<'_>,
+        options: &RenderOptions,
+        view: VerticalView,
+    ) {
+        if let Some(columns) = self.columns.as_mut() {
+            columns.set(index, scanned);
+        }
+        let Some(y) = scanned.surface_y else {
+            return;
+        };
+
+        // Keep the visible height for neighboring slopes even if this
+        // pixel is underwater and does not receive slope shading itself.
+        if options.shading {
+            self.heights[index] = if options.water { scanned.water_y } else { y };
+        }
+        let color = if options.water {
+            // Depth blending depends on this column alone. Blend once
+            // before sampling levels, with no full-image floor buffers.
+            if scanned.terrain_y != scanned.water_y {
+                let depth = (scanned.water_y - scanned.terrain_y).max(1) as f32;
+                let ratio = 0.5 - 0.5 / 40.0 * depth;
+                let color = blend(scanned.surface_color, scanned.floor_color, ratio);
+                self.pixels[index] = rgba(color, OPAQUE);
+                return;
+            }
+            scanned.surface_color
+        } else if matches!(view, VerticalView::Caves(_)) {
+            shade_color(scanned.block_color, (y / 4).clamp(-50, 50) * 4)
+        } else {
+            scanned.block_color
+        };
+        let alpha = if options.shading {
+            PENDING_SHADE
+        } else {
+            OPAQUE
+        };
+        self.pixels[index] = rgba(color, alpha);
     }
 
     fn sample(&self, w: usize, h: usize, step: usize, options: &RenderOptions) -> Self {
@@ -534,13 +565,9 @@ impl Buffers {
         for z in (0..h).step_by(step) {
             for x in (0..w).step_by(step) {
                 let i = z * w + x;
-                next.surface[j] = self.surface[i];
-                if options.water {
-                    next.floor[j] = self.floor[i];
-                    next.terrain_y[j] = self.terrain_y[i];
-                }
-                if options.water || options.shading {
-                    next.water_y[j] = self.water_y[i];
+                next.pixels[j] = self.pixels[i];
+                if options.shading {
+                    next.heights[j] = self.heights[i];
                 }
                 j += 1;
             }
@@ -549,19 +576,9 @@ impl Buffers {
     }
 
     fn shade(&mut self, w: usize, h: usize, options: &RenderOptions) {
-        shade_pass(
-            &mut self.surface,
-            &self.floor,
-            if options.water {
-                &self.terrain_y
-            } else {
-                &self.water_y
-            },
-            &self.water_y,
-            w,
-            h,
-            options,
-        );
+        if options.shading {
+            shade_pass(&mut self.pixels, &self.heights, w, h, options);
+        }
     }
 }
 
@@ -621,84 +638,53 @@ fn draw_chunk(
             let index = z * w + px as usize;
             let scanned = scanner.at(bx as usize, bz as usize);
 
-            if let Some(y) = scanned.surface_y {
-                buffers.surface[index] = OPAQUE
-                    | if options.water {
-                        buffers.floor[index] = scanned.floor_color;
-                        buffers.water_y[index] = scanned.water_y;
-                        buffers.terrain_y[index] = scanned.terrain_y;
-                        scanned.surface_color
-                    } else if matches!(view, VerticalView::Caves(_)) {
-                        shade_color(scanned.block_color, (y / 4).clamp(-50, 50) * 4)
-                    } else {
-                        if options.shading {
-                            buffers.water_y[index] = y;
-                        }
-                        scanned.block_color
-                    };
-            }
-            if let Some(columns) = buffers.columns.as_mut() {
-                columns.set(index, &scanned);
-            }
+            buffers.record(index, &scanned, options, view);
         }
     }
 }
 
-/// Blends water surface with the block below and applies slope/altitude
-/// shading (port of `TileImage.shade`).
+/// Apply slope and altitude shading at the target resolution.
 fn shade_pass(
-    surface: &mut [u32],
-    floor: &[u32],
-    terrain_h: &[i32],
-    water_h: &[i32],
+    pixels: &mut [[u8; 4]],
+    heights: &[i32],
     w: usize,
     h: usize,
     options: &RenderOptions,
 ) {
-    if !options.water && !options.shading {
-        return;
-    }
     for z in 0..h {
         for x in 0..w {
             let index = z * w + x;
-            if surface[index] == 0 {
+            let pixel = &mut pixels[index];
+            if pixel[3] != PENDING_SHADE {
                 continue;
             }
-            let th = terrain_h[index];
-            let wh = water_h[index];
+            let wh = heights[index];
+            let z_shade = if h == 1 {
+                0.0
+            } else if z == 0 {
+                (heights[index + w] - wh) as f32
+            } else if z == h - 1 {
+                (wh - heights[index - w]) as f32
+            } else {
+                ((heights[index + w] - heights[index - w]) * 2) as f32
+            };
+            let x_shade = if w == 1 {
+                0.0
+            } else if x == 0 {
+                (heights[index + 1] - wh) as f32
+            } else if x == w - 1 {
+                (wh - heights[index - 1]) as f32
+            } else {
+                ((heights[index + 1] - heights[index - 1]) * 2) as f32
+            };
 
-            if th != wh {
-                // Underwater: blend surface water color toward the sea floor.
-                let depth = (wh - th).max(1) as f32;
-                let ratio = 0.5 - 0.5 / 40.0 * depth;
-                surface[index] = OPAQUE | blend(surface[index], floor[index], ratio);
-            } else if options.shading {
-                let z_shade = if h == 1 {
-                    0.0
-                } else if z == 0 {
-                    (water_h[index + w] - wh) as f32
-                } else if z == h - 1 {
-                    (wh - water_h[index - w]) as f32
-                } else {
-                    ((water_h[index + w] - water_h[index - w]) * 2) as f32
-                };
-                let x_shade = if w == 1 {
-                    0.0
-                } else if x == 0 {
-                    (water_h[index + 1] - wh) as f32
-                } else if x == w - 1 {
-                    (wh - water_h[index - 1]) as f32
-                } else {
-                    ((water_h[index + 1] - water_h[index - 1]) * 2) as f32
-                };
-
-                let mut shade = (x_shade + z_shade).clamp(-8.0, 8.0);
-                if options.altitude_shading {
-                    let altitude = ((wh - 64) as f32 * 12.0 / 256.0).clamp(-4.0, 12.0);
-                    shade += altitude;
-                }
-                surface[index] = OPAQUE | shade_color(surface[index], (shade * 8.0) as i32);
+            let mut shade = (x_shade + z_shade).clamp(-8.0, 8.0);
+            if options.altitude_shading {
+                let altitude = ((wh - 64) as f32 * 12.0 / 256.0).clamp(-4.0, 12.0);
+                shade += altitude;
             }
+            let color = u32::from_be_bytes(*pixel) >> 8;
+            *pixel = rgba(shade_color(color, (shade * 8.0) as i32), OPAQUE);
         }
     }
 }
@@ -733,14 +719,75 @@ mod tests {
 
     #[test]
     fn black_pixels_stay_opaque_beside_empty_columns() {
-        let mut buffers = Buffers::new(2, 2, 0, 0, &RenderOptions::default());
+        let options = RenderOptions::default();
+        let mut buffers = Buffers::new(2, 2, 0, 0, &options);
         // A shadow clamped to black, an empty column, a blend rounded down
         // to black, and a black surface at sea level on flat terrain.
-        buffers.surface = vec![OPAQUE | 0x010101, 0, OPAQUE | 0x010101, OPAQUE];
-        buffers.water_y = vec![72, 64, 64, 64];
-        buffers.terrain_y = vec![72, 64, 63, 64];
-        buffers.shade(2, 2, &RenderOptions::default());
-        assert_eq!(buffers.surface, [OPAQUE, 0, OPAQUE, OPAQUE]);
+        for (index, surface, floor, color) in
+            [(0, 72, 72, 0x010101), (2, 64, 63, 0x010101), (3, 64, 64, 0)]
+        {
+            let scanned = column::ScannedColumn {
+                surface_y: Some(surface),
+                water_y: surface,
+                terrain_y: floor,
+                surface_color: color,
+                ..Default::default()
+            };
+            buffers.record(index, &scanned, &options, VerticalView::Surface);
+        }
+        // Hold the transparent neighbor at sea level to isolate the
+        // alpha behavior from the slope of the lower-right pixel.
+        buffers.heights[1] = 64;
+        buffers.shade(2, 2, &options);
+        let black = [0, 0, 0, OPAQUE];
+        assert_eq!(buffers.pixels, [black, [0; 4], black, black]);
+    }
+
+    #[test]
+    fn water_blends_before_sampling_and_contributes_height_to_neighbor_shading() {
+        for shading in [false, true] {
+            let options = RenderOptions {
+                shading,
+                altitude_shading: false,
+                ..RenderOptions::default()
+            };
+            let mut grid = Buffers::new(4, 2, 0, 0, &options);
+            let dry = column::ScannedColumn {
+                surface_y: Some(63),
+                water_y: 63,
+                terrain_y: 63,
+                surface_color: 0x404040,
+                ..Default::default()
+            };
+            let water = column::ScannedColumn {
+                surface_y: Some(65),
+                water_y: 65,
+                terrain_y: 45,
+                surface_color: 0x4080C0,
+                floor_color: 0xC08040,
+                ..Default::default()
+            };
+            grid.record(0, &dry, &options, VerticalView::Surface);
+            grid.record(2, &water, &options, VerticalView::Surface);
+            assert_eq!(grid.heights.len(), if shading { 8 } else { 0 });
+            let small = grid.sample(4, 2, 2, &options);
+            let result = finish(small, 2, 1, &options, Vec::new());
+            let land = if shading { 80 } else { 64 };
+            assert_eq!(result.pixels, [land, land, land, 255, 96, 128, 160, 255]);
+        }
+    }
+
+    #[test]
+    fn finished_tile_reuses_the_same_pixel_allocation() {
+        let options = RenderOptions::default();
+        let grid = Buffers::new(512, 512, 0, 0, &options);
+        let start = grid.pixels.as_ptr().cast::<u8>();
+        let bytes = std::mem::size_of_val(grid.pixels.as_slice())
+            + std::mem::size_of_val(grid.heights.as_slice());
+        assert_eq!(bytes, 2 * 1024 * 1024);
+        let image = finish(grid, 512, 512, &options, Vec::new());
+        assert_eq!(image.pixels.as_ptr(), start);
+        assert!(image.pixels.iter().all(|v| *v == 0));
     }
 
     #[test]
@@ -947,9 +994,8 @@ mod tests {
             [(32, 16), (16, 8), (4, 2), (2, 1)]
         );
         let mut fine = Buffers::new(4, 2, 0, 0, &options);
-        fine.surface.fill(OPAQUE | 0x404040);
-        fine.water_y = vec![64, 50, 65, 50, 64, 50, 65, 50];
-        fine.terrain_y = fine.water_y.clone();
+        fine.pixels.fill(rgba(0x404040, PENDING_SHADE));
+        fine.heights = vec![64, 50, 65, 50, 64, 50, 65, 50];
         let image = finish(fine.sample(4, 2, 2, &options), 2, 1, &options, Vec::new());
         assert_eq!(image.pixels, [72, 72, 72, 255, 72, 72, 72, 255]);
     }
@@ -964,17 +1010,17 @@ mod tests {
                 columns: false,
             };
             let mut grid = Buffers::new(4, 2, 0, 0, &options);
-            assert!(grid.floor.is_empty() && grid.terrain_y.is_empty());
-            grid.surface.fill(OPAQUE | 0x404040);
+            grid.pixels
+                .fill(rgba(0x404040, if shading { PENDING_SHADE } else { OPAQUE }));
             if shading {
-                grid.water_y[2] = 1;
+                grid.heights[2] = 1;
             } else {
-                assert!(grid.water_y.is_empty());
+                assert!(grid.heights.is_empty());
             }
             let mut small = grid.sample(4, 2, 2, &options);
             small.shade(2, 1, &options);
             let expected = if shading { 0x484848 } else { 0x404040 };
-            assert_eq!(small.surface, [OPAQUE | expected; 2]);
+            assert_eq!(small.pixels, [rgba(expected, OPAQUE); 2]);
         }
     }
 
@@ -987,22 +1033,18 @@ mod tests {
         for (width, height) in [(3, 1), (1, 3), (1, 1)] {
             let count = width * height;
             let heights = &[64, 65, 66][..count];
-            let mut surface = vec![OPAQUE | 0x404040; count];
-            shade_pass(
-                &mut surface,
-                &[0; 3][..count],
-                heights,
-                heights,
-                width,
-                height,
-                &options,
-            );
+            let mut surface = vec![rgba(0x404040, PENDING_SHADE); count];
+            shade_pass(&mut surface, heights, width, height, &options);
             if count == 1 {
-                assert_eq!(surface, [OPAQUE | 0x404040]);
+                assert_eq!(surface, [rgba(0x404040, OPAQUE)]);
             } else {
                 assert_eq!(
                     surface,
-                    [OPAQUE | 0x484848, OPAQUE | 0x606060, OPAQUE | 0x484848]
+                    [
+                        rgba(0x484848, OPAQUE),
+                        rgba(0x606060, OPAQUE),
+                        rgba(0x484848, OPAQUE)
+                    ]
                 );
             }
         }
