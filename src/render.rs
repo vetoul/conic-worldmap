@@ -651,41 +651,44 @@ fn shade_pass(
     h: usize,
     options: &RenderOptions,
 ) {
-    for z in 0..h {
-        for x in 0..w {
-            let index = z * w + x;
-            let pixel = &mut pixels[index];
+    if w == 0 || h == 0 {
+        return;
+    }
+    let row = |z: usize| &heights[z * w..(z + 1) * w];
+    for (z, scanline) in pixels.chunks_exact_mut(w).enumerate() {
+        // A missing neighbor uses the current height. Edges take a
+        // one-sided difference, interiors twice the two-sided difference.
+        let north = row(z.saturating_sub(1));
+        let center = row(z);
+        let south = row((z + 1).min(h - 1));
+        let z_scale = if z == 0 || z + 1 == h { 1 } else { 2 };
+        let shade = |x: usize, pixel: &mut [u8; 4], dx: i32| {
             if pixel[3] != PENDING_SHADE {
-                continue;
+                return;
             }
-            let wh = heights[index];
-            let z_shade = if h == 1 {
-                0.0
-            } else if z == 0 {
-                (heights[index + w] - wh) as f32
-            } else if z == h - 1 {
-                (wh - heights[index - w]) as f32
+            let dz = (south[x] - north[x]) * z_scale;
+            let slope = (dx + dz).clamp(-8, 8);
+            // The altitude contribution is 3/8 of a color step per block.
+            // Keep eighths until after adding the slope so that negative
+            // and positive fractions truncate together toward zero.
+            let amount = if options.altitude_shading {
+                let altitude = ((center[x] - 64) * 3).clamp(-256, 768);
+                (slope * 64 + altitude) / 8
             } else {
-                ((heights[index + w] - heights[index - w]) * 2) as f32
+                slope * 8
             };
-            let x_shade = if w == 1 {
-                0.0
-            } else if x == 0 {
-                (heights[index + 1] - wh) as f32
-            } else if x == w - 1 {
-                (wh - heights[index - 1]) as f32
-            } else {
-                ((heights[index + 1] - heights[index - 1]) * 2) as f32
-            };
-
-            let mut shade = (x_shade + z_shade).clamp(-8.0, 8.0);
-            if options.altitude_shading {
-                let altitude = ((wh - 64) as f32 * 12.0 / 256.0).clamp(-4.0, 12.0);
-                shade += altitude;
-            }
-            let color = u32::from_be_bytes(*pixel) >> 8;
-            *pixel = rgba(shade_color(color, (shade * 8.0) as i32), OPAQUE);
+            let adjust = |c: u8| (i16::from(c) + amount as i16).clamp(0, 255) as u8;
+            *pixel = [adjust(pixel[0]), adjust(pixel[1]), adjust(pixel[2]), OPAQUE];
+        };
+        if w == 1 {
+            shade(0, &mut scanline[0], 0);
+            continue;
         }
+        shade(0, &mut scanline[0], center[1] - center[0]);
+        for x in 1..w - 1 {
+            shade(x, &mut scanline[x], (center[x + 1] - center[x - 1]) * 2);
+        }
+        shade(w - 1, &mut scanline[w - 1], center[w - 1] - center[w - 2]);
     }
 }
 
@@ -1022,6 +1025,51 @@ mod tests {
             let expected = if shading { 0x484848 } else { 0x404040 };
             assert_eq!(small.pixels, [rgba(expected, OPAQUE); 2]);
         }
+    }
+
+    #[test]
+    fn light_offsets_match_the_float_rule_across_the_altitude_range() {
+        let options = RenderOptions {
+            altitude_shading: true,
+            ..RenderOptions::default()
+        };
+        // Exercise every fractional step and both clamps, including the
+        // extreme section indices accepted by Chunk::parse_modern.
+        for y in (-32..=330).chain([-32768, 32783]) {
+            for dx in -9..=9 {
+                let other = (y + dx).clamp(-32768, 32783);
+                let heights = [y, other];
+                let slope = ((other - y) as f32).clamp(-8.0, 8.0);
+                let altitude = ((y - 64) as f32 * 12.0 / 256.0).clamp(-4.0, 12.0);
+                let offset = ((slope + altitude) * 8.0) as i32;
+                let wet = [16, 24, 64, OPAQUE];
+                let mut pixels = [[1, 103, 249, PENDING_SHADE], wet];
+                shade_pass(&mut pixels, &heights, 2, 1, &options);
+                assert_eq!(
+                    pixels,
+                    [rgba(shade_color(0x0167f9, offset), OPAQUE), wet],
+                    "y={y} dx={dx}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn slope_combines_both_axes_before_clamping() {
+        let options = RenderOptions {
+            altitude_shading: false,
+            ..RenderOptions::default()
+        };
+        let heights = [64, 32783, 65, -32768, 64, 32783, 64, -32767, 65];
+        let mut pixels = [rgba(0x404040, PENDING_SHADE); 9];
+        pixels[1] = [0; 4];
+        shade_pass(&mut pixels, &heights, 3, 3, &options);
+        assert_eq!(pixels[1], [0; 4]);
+        // Two steep slopes of opposite sign leave a difference of one
+        // block. Interior pixels double it before applying eight steps.
+        assert_eq!(pixels[4], rgba(0x505050, OPAQUE));
+        assert_eq!(pixels[0], rgba(0, OPAQUE));
+        assert_eq!(pixels[8], rgba(0x808080, OPAQUE));
     }
 
     #[test]
