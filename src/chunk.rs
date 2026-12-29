@@ -678,33 +678,112 @@ pub fn infer_grid_base(layers: usize, surface: &[i64], tops: &[Option<i32>; 256]
     base
 }
 
+fn is_air(state: &BlockState) -> bool {
+    matches!(
+        state.name.as_str(),
+        "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+    )
+}
+
+// In padded layouts a word contains a whole number of blocks. The sky
+// above most columns can be skipped one word at a time. Check every
+// other index until its column finds a surface, including invalid IDs.
+fn scan_surface_words<const BITS: usize>(
+    section: &Section,
+    tops: &mut [Option<i32>; 256],
+    missing: &mut usize,
+) -> Option<()> {
+    let per_word = 64 / BITS;
+    let mask = (1 << BITS) - 1;
+    let mut air = [false; 64];
+    let palette = &section.block_palette;
+    if palette.len() > 1 << BITS {
+        return None;
+    }
+    let air = &mut air[..palette.len()];
+    for (flag, state) in air.iter_mut().zip(palette) {
+        *flag = is_air(state);
+    }
+    let repeated = air.iter().position(|&v| v).map(|id| {
+        let ones = (u64::MAX >> (64 % BITS)) / mask;
+        ones * id as u64
+    });
+    for (i, &word) in section.block_data.iter().enumerate().rev() {
+        if Some(word) == repeated {
+            continue;
+        }
+        let start = i * per_word;
+        for slot in (0..per_word.min(4096 - start)).rev() {
+            let index = start + slot;
+            let top = &mut tops[index % 256];
+            if top.is_some() {
+                continue;
+            }
+            let id = (word >> (slot * BITS)) & mask;
+            if !*air.get(id as usize)? {
+                *top = Some(section.y * 16 + (index / 256) as i32);
+                *missing -= 1;
+                if *missing == 0 {
+                    return Some(());
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+fn surface_tops(sections: &[Section]) -> Option<[Option<i32>; 256]> {
+    let mut tops = [None; 256];
+    let mut missing = 256;
+    for s in sections.iter().rev() {
+        if missing == 0 {
+            break;
+        }
+        if s.block_palette.is_empty() {
+            continue;
+        }
+        match s.block_data.len() {
+            0 => {
+                // A section without indices repeats its first entry.
+                if !is_air(&s.block_palette[0]) {
+                    for top in &mut tops {
+                        top.get_or_insert(s.y * 16 + 15);
+                    }
+                    break;
+                }
+            }
+            256 => scan_surface_words::<4>(s, &mut tops, &mut missing)?,
+            342 => scan_surface_words::<5>(s, &mut tops, &mut missing)?,
+            410 => scan_surface_words::<6>(s, &mut tops, &mut missing)?,
+            _ => {
+                for (i, top) in tops.iter_mut().enumerate() {
+                    if top.is_some() {
+                        continue;
+                    }
+                    for row in (0..16).rev() {
+                        let id = s.block_palette_index(i % 16, row, i / 16)?;
+                        if !is_air(s.block_palette.get(id)?) {
+                            *top = Some(s.y * 16 + row as i32);
+                            missing -= 1;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(tops)
+}
+
+// Keep the surface scan and its column buffers out of the ordinary
+// overworld parser, where both section boundaries already match.
+#[inline(never)]
 fn custom_grid_base(level: &Nbt, sections: &[Section], layers: usize) -> Option<i32> {
     let surface = level
         .get("Heightmaps")?
         .get("WORLD_SURFACE")?
         .as_long_array()?;
-    let mut tops = [None; 256];
-    for s in sections
-        .iter()
-        .rev()
-        .filter(|s| !s.block_palette.is_empty())
-    {
-        for (i, top) in tops.iter_mut().enumerate() {
-            if top.is_some() {
-                continue;
-            }
-            for row in (0..16).rev() {
-                let id = s.block_palette_index(i % 16, row, i / 16)?;
-                if !matches!(
-                    s.block_palette.get(id)?.name.as_str(),
-                    "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-                ) {
-                    *top = Some(s.y * 16 + row as i32);
-                    break;
-                }
-            }
-        }
-    }
+    let tops = surface_tops(sections)?;
     let heights: Vec<_> = surface.iter().copied().map(i64::from_be_bytes).collect();
     let base = infer_grid_base(layers, &heights, &tops)?;
     sections
@@ -898,6 +977,53 @@ mod tests {
                 ]),
             ),
         ])
+    }
+
+    #[test]
+    fn packed_surfaces_keep_the_highest_non_air_block_per_column() {
+        for bits in [4usize, 5, 6] {
+            let per = 64 / bits;
+            let mut section = Section::empty(-3);
+            section.block_palette = ["stone", "air", "cave_air", "void_air"]
+                .map(|id| BlockState::from_nbt(&name(&format!("minecraft:{id}"))))
+                .to_vec();
+            section.block_data = vec![0; 4096usize.div_ceil(per)];
+            let mut expected = [None; 256];
+            for i in 0..4096 {
+                let column = i % 256;
+                // Keep some entire rows clear, with air at a nonzero
+                // palette index. Other words straddle Z and Y boundaries.
+                let id = if column % 9 != 0 && i / 256 <= column % 16 {
+                    expected[column] = Some(-48 + (i / 256) as i32);
+                    0
+                } else if column < 64 {
+                    1
+                } else {
+                    1 + column % 3
+                };
+                section.block_data[i / per] |= (id as u64) << ((i % per) * bits);
+            }
+            // Unused slots in the last word are not block indices.
+            if 4096 % per != 0 {
+                *section.block_data.last_mut().unwrap() |= u64::MAX << ((4096 % per) * bits);
+            }
+            let span = std::slice::from_ref(&section);
+            assert_eq!(surface_tops(span), Some(expected));
+            let mut lower = Section::empty(-5);
+            lower
+                .block_palette
+                .push(BlockState::from_nbt(&name("minecraft:water")));
+            assert_eq!(
+                surface_tops(&[lower, section.clone()]),
+                Some(expected.map(|h| h.or(Some(-65))))
+            );
+            // The first column is empty. Its invalid bottom index must
+            // be seen, while an invalid index below a surface is irrelevant.
+            section.block_data[0] |= 15 << bits;
+            assert_eq!(surface_tops(std::slice::from_ref(&section)), Some(expected));
+            section.block_data[0] |= 15;
+            assert!(surface_tops(&[section]).is_none());
+        }
     }
 
     #[test]
