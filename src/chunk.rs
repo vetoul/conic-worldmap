@@ -471,8 +471,8 @@ impl Chunk {
             ChunkFormat::Palette
         };
 
-        let legacy_biomes =
-            legacy_biomes_from(level, root.get("DataVersion").and_then(Nbt::as_i32));
+        let version = root.get("DataVersion").and_then(Nbt::as_i32);
+        let legacy_biomes = legacy_biomes_from(level, version);
         let mut raw = Vec::with_capacity(sections.len());
         for tag in sections {
             let mut section = Section::from_nbt(tag, false);
@@ -496,14 +496,24 @@ impl Chunk {
                 if grid.len().is_multiple_of(64) && (64..=64 * 256).contains(&grid.len()) =>
             {
                 let layers = grid.len() / 64;
-                let base = match layers {
-                    16 if level.get("yPos").is_none() => 0,
-                    _ => custom_grid_base(level, &raw, layers)
-                        .or_else(|| (layers == 24 && level.get("yPos").is_none()).then_some(-4))
-                        .ok_or_else(|| {
-                            WorldError::Nbt("cannot identify custom biome grid origin".into())
-                        })?,
+                let base = if let Some(y) = level.get("yPos") {
+                    y.as_i32()
+                        .filter(|&v| (-128..=128 - layers as i32).contains(&v))
+                } else {
+                    let terrain = raw
+                        .iter()
+                        .filter(|s| !s.block_palette.is_empty())
+                        .map(|s| s.y);
+                    match GridOrigin::for_sections(layers, version.unwrap_or_default(), terrain) {
+                        GridOrigin::Fixed(y) => Some(y),
+                        GridOrigin::FromSurface { fallback } => {
+                            custom_grid_base(level, &raw, layers).or(fallback)
+                        }
+                    }
                 };
+                let base = base.ok_or_else(|| {
+                    WorldError::Nbt("cannot identify custom biome grid origin".into())
+                })?;
                 (base, layers as i32)
             }
             _ => (0, 16),
@@ -592,6 +602,44 @@ fn chunk_coords(root: &Nbt, level: Option<&Nbt>) -> Result<(i32, i32), WorldErro
     Ok((x, z))
 }
 
+/// How to locate a legacy biome grid when the chunk omits Level.yPos.
+pub enum GridOrigin {
+    /// The version or the section bounds determine the bottom section.
+    Fixed(i32),
+    /// Check WORLD_SURFACE. Only use the conventional origin if every
+    /// terrain section fits there and the map cannot establish a shift.
+    FromSurface { fallback: Option<i32> },
+}
+
+impl GridOrigin {
+    /// Pass section Y coordinates with block palettes, excluding light-only
+    /// neighbors. A grid's length gives its height, not its elevation.
+    pub fn for_sections(layers: usize, version: i32, terrain: impl Iterator<Item = i32>) -> Self {
+        let default = match layers {
+            16 if version < 2694 => return Self::Fixed(0),
+            16 => 0,
+            24 if version < 2724 => -4,
+            _ => return Self::FromSurface { fallback: None },
+        };
+        let last = default + layers as i32 - 1;
+        let (mut bottom, mut top) = (false, false);
+        for y in terrain {
+            if !(default..=last).contains(&y) {
+                return Self::FromSurface { fallback: None };
+            }
+            bottom |= y == default;
+            top |= y == last;
+        }
+        if bottom && top {
+            Self::Fixed(default)
+        } else {
+            Self::FromSurface {
+                fallback: Some(default),
+            }
+        }
+    }
+}
+
 /// Recover the bottom section of a custom 1.17 dimension without yPos.
 /// The biome grid fixes the heightmap width. Every stored WORLD_SURFACE
 /// column must agree with the absolute Y of its highest non-air block.
@@ -631,11 +679,6 @@ pub fn infer_grid_base(layers: usize, surface: &[i64], tops: &[Option<i32>; 256]
 }
 
 fn custom_grid_base(level: &Nbt, sections: &[Section], layers: usize) -> Option<i32> {
-    if let Some(y) = level.get("yPos") {
-        return y
-            .as_i32()
-            .filter(|&v| (-128..=128 - layers as i32).contains(&v));
-    }
     let surface = level
         .get("Heightmaps")?
         .get("WORLD_SURFACE")?
@@ -663,7 +706,11 @@ fn custom_grid_base(level: &Nbt, sections: &[Section], layers: usize) -> Option<
         }
     }
     let heights: Vec<_> = surface.iter().copied().map(i64::from_be_bytes).collect();
-    infer_grid_base(layers, &heights, &tops)
+    let base = infer_grid_base(layers, &heights, &tops)?;
+    sections
+        .iter()
+        .all(|s| s.block_palette.is_empty() || (base..base + layers as i32).contains(&s.y))
+        .then_some(base)
 }
 
 /// Reads the chunk-level biome storage, translating 1.15+ byte-encoded ints.
@@ -851,6 +898,59 @@ mod tests {
                 ]),
             ),
         ])
+    }
+
+    #[test]
+    fn shifted_sixteen_layer_grids_are_not_always_overworlds() {
+        // A single populated layer can fit inside both the usual span
+        // and a shifted span. Only WORLD_SURFACE disambiguates the two.
+        for (base, y) in [(-8, -8), (-4, 2), (4, 6), (4, 19), (0, 0)] {
+            let mut grid = vec![0; 1024];
+            grid[((y - base) * 64) as usize] = 19;
+            let mut words = vec![0_i64; 37];
+            for i in 0..256 {
+                words[i / 7] |= (i64::from(y + 1 - base) * 16) << (i % 7 * 9);
+            }
+            let mut root = level_root(
+                0,
+                0,
+                vec![
+                    Nbt::Compound(vec![("Y".into(), Nbt::Int(base - 1))]),
+                    palette_section(y, vec!["minecraft:stone"], vec![]),
+                ],
+                Nbt::IntArray(grid),
+            );
+            let Nbt::Compound(data) = &mut root else {
+                unreachable!()
+            };
+            data.push(("DataVersion".into(), Nbt::Int(2730)));
+            let (_, Nbt::Compound(level)) = &mut data[2] else {
+                unreachable!()
+            };
+            level.push((
+                "Heightmaps".into(),
+                Nbt::Compound(vec![("WORLD_SURFACE".into(), long_array_tag(&words))]),
+            ));
+            let chunk = Chunk::parse(&root).unwrap();
+            assert_eq!(chunk.y_min, base);
+            let section = &chunk.sections[(y - base) as usize];
+            assert_eq!(section.y, y);
+            assert!(matches!(
+                chunk.biome_ref(section, 0, 0, 0, y * 16),
+                Some(BiomeRef::LegacyId(19))
+            ));
+            if !(0..16).contains(&y) {
+                // Losing the evidence must not silently clip the terrain.
+                let Nbt::Compound(data) = &mut root else {
+                    unreachable!()
+                };
+                let (_, Nbt::Compound(level)) = &mut data[2] else {
+                    unreachable!()
+                };
+                level.pop();
+                assert!(Chunk::parse(&root).is_err());
+            }
+        }
     }
 
     #[test]
