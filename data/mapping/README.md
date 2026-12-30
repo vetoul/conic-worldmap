@@ -17,6 +17,16 @@ are only an import input; they are not embedded and are not kept in the tree
 delta files). Fetch/regenerate them with MCA Selector's mapping generator if a
 new import is needed.
 
+The numeric table covers the 1,682 registered ID and metadata combinations
+in [minecraft-data](https://github.com/PrismarineJS/minecraft-data/blob/0472b895985a7be903a86dfd8ce814c1edb8d8d2/data/pc/common/legacy.json).
+Power, occupancy and other flags reuse the color of the same material.
+Horizontal bone blocks use the side texture. The light blue variants,
+mushroom interiors and stems, and the dead chorus flower use the mean RGB
+of visible pixels from a local Java Edition 1.12.2 client. Air, barriers
+and structure voids stay transparent for all metadata values. These
+entries apply only to the vanilla IDs, leaving extended IDs independent.
+No client assets are included.
+
 The 26.3 import also assigns the full concrete block color to its stairs
 and slabs. The game can store a default state as a bare name. For the
 112 state-dependent blocks in 26.3 and 115 in 26.4, the compiler selects

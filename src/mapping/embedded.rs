@@ -355,6 +355,41 @@ mod tests {
     }
 
     #[test]
+    fn numeric_colors_cover_orientation_power_and_dye_variants() {
+        let legacy = load(1343).unwrap();
+        let block = |id: u16, data: u16| legacy.table.resolve_legacy_block(id << 4 | data);
+        for id in [0, 166, 217] {
+            for data in 0..16 {
+                assert!(block(id, data).transparent);
+                assert!(!block(id + 256, data).transparent);
+            }
+        }
+        for (id, data, expected) in [
+            (23, 13, 0x565656),  // triggered dispenser
+            (26, 12, 0xa02722),  // occupied bed head
+            (43, 9, 0xdad29e),   // seamless double sandstone slab
+            (90, 2, 0x570abf),   // portal on the Z axis
+            (99, 15, 0xcfccc2),  // all stem faces
+            (147, 15, 0xf9ec4e), // fully powered weighted plate
+            (200, 5, 0x623f60),  // dead chorus flower
+            (216, 4, 0xe0dcc8),  // horizontal bone block
+            (218, 8, 0x666565),  // powered observer
+        ] {
+            assert_eq!(block(id, data).color, expected);
+            assert_eq!(block(id + 256, data).color, 0);
+        }
+        for id in [35, 95, 159, 160, 171, 251, 252] {
+            assert_ne!(block(id, 3).color, block(id, 11).color);
+        }
+        for face in 0..6 {
+            assert_eq!(block(222, face).color, 0x31a3d4);
+        }
+        for face in 0..4 {
+            assert_eq!(block(238, face).color, 0x5ea4d0);
+        }
+    }
+
+    #[test]
     fn materializes_each_mapping_kind() {
         let pre = load(0).unwrap();
         assert_eq!(pre.version, "1.9-1.12");
