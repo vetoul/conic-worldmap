@@ -632,31 +632,37 @@ pub enum GridOrigin {
 }
 
 impl GridOrigin {
+    /// Conventional origin when sparse terrain leaves the bounds open.
+    /// A custom origin needs to remain recoverable after removing a layer.
+    pub fn standard_base(layers: usize, version: i32) -> Option<i32> {
+        match layers {
+            16 => Some(0),
+            24 if version < 2724 => Some(-4),
+            _ => None,
+        }
+    }
+
     /// Pass section Y coordinates with block palettes, excluding light-only
-    /// neighbors. A grid's length gives its height, not its elevation.
+    /// neighbors. When the outermost sections span the entire grid there
+    /// is exactly one possible origin, even if interior sections are absent.
     pub fn for_sections(layers: usize, version: i32, terrain: impl Iterator<Item = i32>) -> Self {
-        let default = match layers {
-            16 if version < 2694 => return Self::Fixed(0),
-            16 => 0,
-            24 if version < 2724 => -4,
-            _ => return Self::FromSurface { fallback: None },
-        };
-        let last = default + layers as i32 - 1;
-        let (mut bottom, mut top) = (false, false);
+        if layers == 16 && version < 2694 {
+            return Self::Fixed(0);
+        }
+        let (mut low, mut high) = (i32::MAX, i32::MIN);
         for y in terrain {
-            if !(default..=last).contains(&y) {
-                return Self::FromSurface { fallback: None };
-            }
-            bottom |= y == default;
-            top |= y == last;
+            low = low.min(y);
+            high = high.max(y);
         }
-        if bottom && top {
-            Self::Fixed(default)
-        } else {
-            Self::FromSurface {
-                fallback: Some(default),
-            }
+        if i8::try_from(low).is_ok()
+            && i8::try_from(high).is_ok()
+            && (high - low + 1) as usize == layers
+        {
+            return Self::Fixed(low);
         }
+        let fallback = Self::standard_base(layers, version)
+            .filter(|&base| low >= base && high < base + layers as i32);
+        Self::FromSurface { fallback }
     }
 }
 
@@ -1092,6 +1098,39 @@ mod tests {
             bytes.extend([base as u8, 0, 0]);
             let chunk = Chunk::parse(&crate::nbt::read_terrain(&bytes).unwrap()).unwrap();
             assert_eq!(chunk.y_min, base);
+        }
+    }
+
+    #[test]
+    fn complete_grid_bounds_do_not_need_a_surface_scan() {
+        for (base, layers) in [(-8, 40), (-4, 16), (4, 16), (-4, 24), (7, 1), (-128, 256)] {
+            let last = base + layers as i32 - 1;
+            let mut sections = vec![palette_section(last, vec!["minecraft:stone"], vec![])];
+            if base != last {
+                sections.push(palette_section(base, vec!["minecraft:grass_block"], vec![]));
+            }
+            // An edge light section must not extend the terrain range.
+            if base > -128 {
+                sections.push(Nbt::Compound(vec![("Y".into(), Nbt::Int(base - 1))]));
+            }
+            let mut root = level_root(0, 0, sections, Nbt::IntArray(vec![19; layers * 64]));
+            let Nbt::Compound(data) = &mut root else {
+                unreachable!()
+            };
+            data.push(("DataVersion".into(), Nbt::Int(2730)));
+            let chunk = Chunk::parse(&root).unwrap();
+            assert_eq!(chunk.y_min, base);
+            assert_eq!(chunk.top_y(), (last + 1) * 16);
+            assert!(matches!(
+                GridOrigin::for_sections(layers, 2730, [last, base].into_iter()),
+                GridOrigin::Fixed(y) if y == base
+            ));
+        }
+        for ys in [[-8, 30], [-8, 32], [100, 139], [i32::MIN, i32::MAX]] {
+            assert!(matches!(
+                GridOrigin::for_sections(40, 2730, ys.into_iter()),
+                GridOrigin::FromSurface { fallback: None }
+            ));
         }
     }
 
