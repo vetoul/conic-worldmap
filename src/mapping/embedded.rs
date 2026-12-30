@@ -355,6 +355,32 @@ mod tests {
     }
 
     #[test]
+    fn numeric_wood_colors_follow_species_and_exposed_faces() {
+        let legacy = load(1343).unwrap();
+        let color = |id: u16, data: u16| legacy.table.resolve_legacy_block(id << 4 | data).color;
+        for (species, gate, fence, end, bark) in [
+            (4, 187, 192, 0x9a5b40, 0x696359), // acacia
+            (5, 186, 191, 0x4e3e29, 0x342817), // dark oak
+        ] {
+            let plank = color(5, species);
+            assert_ne!(plank, 0);
+            for data in 0..16 {
+                assert_eq!(color(gate, data), plank);
+            }
+            assert_eq!(color(fence, 0), plank);
+            assert_eq!(color(125, species), plank);
+            for half in [0, 8] {
+                assert_eq!(color(126, species | half), plank);
+            }
+            let log = species - 4;
+            assert_eq!(color(162, log), end);
+            for axis in [4, 8, 12] {
+                assert_eq!(color(162, log | axis), bark);
+            }
+        }
+    }
+
+    #[test]
     fn numeric_colors_cover_orientation_power_and_dye_variants() {
         let legacy = load(1343).unwrap();
         let block = |id: u16, data: u16| legacy.table.resolve_legacy_block(id << 4 | data);

@@ -25,7 +25,9 @@ mushroom interiors and stems, and the dead chorus flower use the mean RGB
 of visible pixels from a local Java Edition 1.12.2 client. Air, barriers
 and structure voids stay transparent for all metadata values. These
 entries apply only to the vanilla IDs, leaving extended IDs independent.
-No client assets are included.
+Wooden fences, gates, stairs and slabs use the plank color for their
+species. Horizontal logs and bark blocks use the side texture, while
+upright logs use their end grain. No client assets are included.
 
 The 26.3 import also assigns the full concrete block color to its stairs
 and slabs. The game can store a default state as a bare name. For the
