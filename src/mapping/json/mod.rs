@@ -29,8 +29,8 @@ impl ColorTable {
         Self::load_json(colors_json, properties_json, false)
     }
 
-    /// Loads a pre-flattening color table whose tints are keyed by numeric
-    /// biome id (Minecraft 1.13-1.17).
+    /// Loads a color table with numeric biome IDs (Minecraft 1.13-1.17).
+    /// Unassigned slots in this format give tinted blocks an opaque black color.
     pub fn load_legacy(colors_json: &str, properties_json: &str) -> Result<ColorTable, WorldError> {
         Self::load_json(colors_json, properties_json, true)
     }
@@ -222,8 +222,8 @@ fn parse_biomes(value: Option<&Value>) -> Result<Vec<(String, BiomeDef)>, WorldE
 }
 
 /// Parses tints keyed by numeric biome id (1.13-1.17 color tables).
-fn parse_legacy_biomes(value: Option<&Value>) -> Result<Vec<Option<BiomeDef>>, WorldError> {
-    let mut out: Vec<Option<BiomeDef>> = (0..256).map(|_| None).collect();
+fn parse_legacy_biomes(value: Option<&Value>) -> Result<Vec<BiomeDef>, WorldError> {
+    let mut out = vec![BiomeDef::BLACK; 256];
     let value =
         value.ok_or_else(|| WorldError::Color("colors json missing 'tints'".to_string()))?;
     let obj = value
@@ -234,7 +234,7 @@ fn parse_legacy_biomes(value: Option<&Value>) -> Result<Vec<Option<BiomeDef>>, W
             .parse::<usize>()
             .map_err(|_| WorldError::Color(format!("invalid biome id '{id}'")))?;
         if let Some(slot) = out.get_mut(id) {
-            *slot = Some(parse_biome_def(tints)?);
+            *slot = parse_biome_def(tints)?;
         }
     }
     Ok(out)
@@ -307,6 +307,21 @@ mod tests {
 
     fn inline_table(colors: &str) -> ColorTable {
         ColorTable::load(colors, PROPERTIES).unwrap()
+    }
+
+    #[test]
+    fn absent_numeric_slots_differ_from_unset_channels() {
+        let data = r#"{"states": {}, "colors": {}, "tints": {"255": ["123456"]}}"#;
+        let table = ColorTable::load_legacy(data, "{}").unwrap();
+        let registered = table.legacy_biome(255);
+        assert_eq!(registered.tint(TintKind::Grass), 0x123456);
+        assert_eq!(
+            registered.tint(TintKind::Water),
+            BiomeDef::default().tint(TintKind::Water)
+        );
+        for kind in [TintKind::Grass, TintKind::Foliage, TintKind::Water] {
+            assert_eq!(table.legacy_biome(254).tint(kind), 0);
+        }
     }
 
     #[test]

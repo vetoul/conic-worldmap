@@ -48,7 +48,11 @@ impl LegacyBiomes {
             LegacyBiomes::Grid(grid) => {
                 let y = (y_abs.max(0) as usize >> 2).min((grid.len() / 16).saturating_sub(1));
                 let idx = y * 16 + ((z >> 2) & 0x3) * 4 + ((x >> 2) & 0x3);
-                grid.get(idx).map(|&v| v.clamp(0, 255) as u8).unwrap_or(0)
+                // As with integer columns, out-of-range IDs use tint slot zero.
+                // Clamping a large modded ID to 255 selects an unrelated slot.
+                grid.get(idx)
+                    .and_then(|&v| u8::try_from(v).ok())
+                    .unwrap_or(0)
             }
         }
     }
@@ -1296,6 +1300,21 @@ mod tests {
             for y in [0, 63, 255] {
                 assert_eq!(biomes.biome_id(3, 4, y), 19);
                 assert_eq!(biomes.biome_id(2, 4, y), 4);
+            }
+        }
+    }
+
+    #[test]
+    fn numeric_biome_tints_use_zero_for_out_of_range_ids() {
+        for id in [i32::MIN, -1, 0, 1, 127, 128, 254, 255, 256, 65537, i32::MAX] {
+            let expected = if (0..=255).contains(&id) { id as u8 } else { 0 };
+            for (version, count) in [(1976, 256), (2730, 1024)] {
+                let bytes = id.to_be_bytes().repeat(count);
+                for array in [Nbt::IntArray(vec![id; count]), Nbt::ByteArray(bytes)] {
+                    let level = Nbt::Compound(vec![("Biomes".into(), array)]);
+                    let biomes = legacy_biomes_from(&level, Some(version)).unwrap();
+                    assert_eq!(biomes.biome_id(15, 15, 255), expected, "{id}");
+                }
             }
         }
     }

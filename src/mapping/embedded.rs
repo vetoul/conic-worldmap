@@ -260,7 +260,7 @@ fn materialize(compiled: &CompiledMapping, index: usize) -> Result<ColorTable, W
     let version_index = index as i32;
     let blocks = shared_blocks(compiled, index)?;
     let (biomes, legacy_biomes) = if version.biome_keys == "ids" {
-        let mut slots: Vec<Option<BiomeDef>> = vec![None; 256];
+        let mut slots = vec![BiomeDef::BLACK; 256];
         let entries = compiled
             .legacy_biomes
             .get(index)
@@ -268,7 +268,7 @@ fn materialize(compiled: &CompiledMapping, index: usize) -> Result<ColorTable, W
             .unwrap_or(&[]);
         for [id, tint] in entries {
             if let Some(slot) = slots.get_mut(*id as usize) {
-                *slot = Some(biome_def(compiled, *tint as usize)?);
+                *slot = biome_def(compiled, *tint as usize)?;
             }
         }
         (Vec::new(), Some(slots))
@@ -416,6 +416,22 @@ mod tests {
                 pair[1].label,
             );
             assert_ne!(first.id(), next.id());
+        }
+    }
+
+    #[test]
+    fn numeric_tint_defaults_follow_the_chunk_era() {
+        for kind in [TintKind::Grass, TintKind::Foliage, TintKind::Water] {
+            let plains = BiomeDef::default().tint(kind);
+            let pre = load(1343).unwrap();
+            assert_eq!(pre.table.legacy_biome(255).tint(kind), plains);
+            for version in [1519, 1976, 2230, 2586, 2730] {
+                let colors = load(version).unwrap();
+                assert_eq!(colors.table.legacy_biome(1).tint(kind), plains);
+                for id in [51, 254, 255] {
+                    assert_eq!(colors.table.legacy_biome(id).tint(kind), 0);
+                }
+            }
         }
     }
 

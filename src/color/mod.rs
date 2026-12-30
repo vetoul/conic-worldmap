@@ -69,10 +69,20 @@ const DEFAULT_FOLIAGE_TINT: u32 = 0x77ab2f;
 const DEFAULT_WATER_TINT: u32 = 0x3f76e4;
 
 impl BiomeDef {
+    // MCA Selector's 1.13–1.17 numeric tint tables start with black
+    // entries. An alpha byte distinguishes explicit black from an
+    // unset channel (zero), which requests the default plains tint.
+    pub(crate) const BLACK: Self = Self {
+        grass: 0xff00_0000,
+        foliage: 0xff00_0000,
+        water: 0xff00_0000,
+        dry_foliage: 0xff00_0000,
+    };
+
     /// Resolves the tint color for a tint kind, falling back to the foliage
     /// tint for dry foliage and the plains default when unset.
     pub fn tint(&self, kind: TintKind) -> u32 {
-        match kind {
+        let color = match kind {
             TintKind::Grass => {
                 if self.grass == 0 {
                     DEFAULT_GRASS_TINT
@@ -102,7 +112,8 @@ impl BiomeDef {
                 }
             }
             TintKind::None => 0xFFFFFF,
-        }
+        };
+        color & 0x00ff_ffff
     }
 }
 
@@ -114,9 +125,9 @@ pub struct ColorTable {
     /// Biome name -> tints, kept sorted so indices are stable & deterministic.
     pub(crate) biomes: Vec<(String, BiomeDef)>,
     /// Tints keyed by numeric biome id (Minecraft 1.9-1.17 used integer biome
-    /// ids instead of namespaced names). Indexed by biome id, `None` = no tint
-    /// data for that id.
-    pub(crate) legacy_biomes: Option<Vec<Option<BiomeDef>>>,
+    /// ids instead of namespaced names). Each table includes its own defaults
+    /// for unassigned slots.
+    pub(crate) legacy_biomes: Option<Vec<BiomeDef>>,
     /// Pre-flattening block colors indexed by numeric ID, then metadata.
     pub(crate) legacy_blocks: Option<Vec<Box<[BlockDef]>>>,
     /// Monotonic identity, used by the chunk cache to invalidate resolved
@@ -239,7 +250,7 @@ impl ColorTable {
         self.legacy_biomes
             .as_ref()
             .and_then(|biomes| biomes.get(id as usize))
-            .and_then(|b| *b)
+            .copied()
             .unwrap_or_default()
     }
 

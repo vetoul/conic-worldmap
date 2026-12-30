@@ -63,13 +63,13 @@ impl ColorTable {
             row[meta] = def;
         }
 
-        let mut legacy_biomes: Vec<Option<BiomeDef>> = (0..256).map(|_| None).collect();
+        let mut legacy_biomes = vec![BiomeDef::default(); 256];
         for (line_no, line) in biome_csv.lines().enumerate() {
             let mut fields = line.split(';');
             let id = parse_csv_u16(fields.next(), "biome id", line_no)? as usize;
             let def = parse_biome_fields(&mut fields, line_no)?;
             if let Some(slot) = legacy_biomes.get_mut(id) {
-                *slot = Some(def);
+                *slot = def;
             }
         }
 
