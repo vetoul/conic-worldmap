@@ -197,6 +197,9 @@ impl<'a, 'b> Scanner<'a, 'b> {
                 }
             },
             Some(BiomeRef::LegacyId(id)) => self.table.legacy_biome(id),
+            // Java uses slot zero when Level.Biomes is missing. Only
+            // supply its tint, leaving the reported biome absent.
+            None if self.table.legacy_biomes.is_some() => self.table.legacy_biome(0),
             None => self.table.biome(UNKNOWN_BIOME),
         }
     }
@@ -1049,6 +1052,24 @@ mod tests {
             let tint = table.biomes[(x / 4) % 2].1.grass;
             assert_eq!(scanner.at(x, 0).surface_color, apply_tint(0x939393, tint));
         }
+    }
+
+    #[test]
+    fn missing_numeric_biomes_color_the_surface_without_inventing_a_biome() {
+        let mut table = table();
+        let mut grass = section(0, &[state("minecraft:grass_block")], |_, _, _| 0);
+        grass.biome_palette.clear();
+        let chunk = chunk(vec![grass]);
+        let modern = scan_at(&chunk, &table, 0, 0);
+        assert_eq!(modern.surface_color, apply_tint(0x939393, 0x91bd59));
+        table.legacy_biomes = Some(vec![BiomeDef {
+            grass: 0x8eb971,
+            ..Default::default()
+        }]);
+        let numeric = scan_at(&chunk, &table, 0, 0);
+        assert_eq!(numeric.surface_color, apply_tint(0x939393, 0x8eb971));
+        assert_eq!(numeric.legacy_biome, None);
+        assert_eq!(numeric.biome, None);
     }
 
     #[test]
