@@ -888,15 +888,32 @@ fn load_pre_flattening(data: &Path) -> Result<Value, String> {
         .map_err(|e| format!("pre_flattening/colors.csv: {e}"))?;
     let biomes = fs::read_to_string(data.join("pre_flattening/biome_colors.csv"))
         .map_err(|e| format!("pre_flattening/biome_colors.csv: {e}"))?;
-    Ok(json!({
-        "colors_csv": colors,
-        "biome_colors_csv": biomes,
-    }))
+    Ok(pre_flattening_tables(&colors, &biomes))
+}
+
+fn pre_flattening_tables(colors: &str, biomes: &str) -> Value {
+    // These tables are embedded verbatim. Git can check them out with CRLF
+    // on Windows, but the compiled blob must match an LF checkout.
+    json!({
+        "colors_csv": colors.replace("\r\n", "\n"),
+        "biome_colors_csv": biomes.replace("\r\n", "\n"),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_csv_is_independent_of_checkout_line_endings() {
+        let colors = "0;0;000000\n1;0;7d7d7d\n";
+        let biomes = "0;8eb971;71a74d;3f76e4\n1;91bd59;77ab2f;3f76e4";
+        let windows =
+            pre_flattening_tables(&colors.replace('\n', "\r\n"), &biomes.replace('\n', "\r\n"));
+        assert_eq!(windows["colors_csv"], colors);
+        assert_eq!(windows["biome_colors_csv"], biomes);
+        assert_eq!(windows, pre_flattening_tables(colors, biomes));
+    }
 
     #[test]
     fn decodes_bitset_state_keys() {
