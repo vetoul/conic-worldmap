@@ -491,11 +491,31 @@ impl Chunk {
             raw.push(section);
         }
         raw.sort_by_key(|s| s.y);
-        let (y_min, layers) = match &legacy_biomes {
+        let layers = match &legacy_biomes {
             Some(LegacyBiomes::Grid(grid))
                 if grid.len().is_multiple_of(64) && (64..=64 * 256).contains(&grid.len()) =>
             {
-                let layers = grid.len() / 64;
+                Some(grid.len() / 64)
+            }
+            // In 1.17 a sparse section list can omit either end of the
+            // dimension. Each post-processing row still covers one layer.
+            None if matches!(version, Some(2694..=2833)) && level.get("Biomes").is_none() => {
+                match level.get("PostProcessing") {
+                    None => None,
+                    Some(Nbt::List(rows)) if rows.is_empty() => None,
+                    Some(Nbt::List(rows))
+                        if rows.len() <= 256
+                            && rows.iter().all(|row| matches!(row, Nbt::List(_))) =>
+                    {
+                        Some(rows.len())
+                    }
+                    _ => return Err(WorldError::Nbt("invalid PostProcessing rows".into())),
+                }
+            }
+            _ => None,
+        };
+        let (y_min, layers) = match layers {
+            Some(layers) => {
                 let base = if let Some(y) = level.get("yPos") {
                     y.as_i32()
                         .filter(|&v| (-128..=128 - layers as i32).contains(&v))
@@ -516,7 +536,7 @@ impl Chunk {
                 })?;
                 (base, layers as i32)
             }
-            _ => (0, 16),
+            None => (0, 16),
         };
         raw.retain(|s| (y_min..y_min + layers).contains(&s.y));
 
@@ -1023,6 +1043,55 @@ mod tests {
             assert_eq!(surface_tops(std::slice::from_ref(&section)), Some(expected));
             section.block_data[0] |= 15;
             assert!(surface_tops(&[section]).is_none());
+        }
+    }
+
+    #[test]
+    fn processing_rows_preserve_shifted_terrain_without_inventing_biomes() {
+        for (base, y, layers, bits) in [(-4, -2, 16, 9), (4, 19, 16, 9), (-8, 25, 40, 10)] {
+            let mut bytes = b"\x0a\0\0\x03\0\x0bDataVersion".to_vec();
+            bytes.extend(2730_i32.to_be_bytes());
+            bytes.extend(b"\x0a\0\x05Level\x03\0\x04xPos\0\0\0\0\x03\0\x04zPos\0\0\0\0");
+            bytes.extend(b"\x09\0\x08Sections\x0a\0\0\0\x01\x01\0\x01Y");
+            bytes.push(y as u8);
+            bytes.extend(b"\x09\0\x07Palette\x0a\0\0\0\x01\x08\0\x04Name\0\x0fminecraft:stone\0\0");
+            bytes.extend(b"\x09\0\x0ePostProcessing\x09");
+            bytes.extend(i32::to_be_bytes(layers));
+            for _ in 0..layers {
+                bytes.extend(b"\x02\0\0\0\x01\0\x17");
+            }
+            let end = bytes.len();
+            let per = 64 / bits;
+            let mut words = vec![0_i64; 256_usize.div_ceil(per)];
+            for i in 0..256 {
+                words[i / per] |= (i64::from(y + 1 - base) * 16) << (i % per * bits);
+            }
+            bytes.extend(b"\x0a\0\x0aHeightmaps\x0c\0\x0dWORLD_SURFACE");
+            bytes.extend((words.len() as i32).to_be_bytes());
+            for word in words {
+                bytes.extend(word.to_be_bytes());
+            }
+            bytes.extend([0, 0, 0]);
+            for root in [
+                crate::nbt::read(&bytes).unwrap().1,
+                crate::nbt::read_terrain(&bytes).unwrap(),
+            ] {
+                let chunk = Chunk::parse(&root).unwrap();
+                assert_eq!(chunk.y_min, base);
+                assert!(chunk.legacy_biomes.is_none());
+                assert_eq!(chunk.sections[(y - base) as usize].y, y);
+            }
+
+            // A count alone cannot disambiguate these spans. An explicit
+            // origin is sufficient even without a surface heightmap.
+            bytes.truncate(end);
+            bytes.extend([0, 0]);
+            assert!(Chunk::parse(&crate::nbt::read_terrain(&bytes).unwrap()).is_err());
+            bytes.truncate(end);
+            bytes.extend(b"\x01\0\x04yPos");
+            bytes.extend([base as u8, 0, 0]);
+            let chunk = Chunk::parse(&crate::nbt::read_terrain(&bytes).unwrap()).unwrap();
+            assert_eq!(chunk.y_min, base);
         }
     }
 

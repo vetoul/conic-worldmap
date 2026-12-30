@@ -121,6 +121,7 @@ mod tag_id {
 enum ParseError {
     UnexpectedEnd,
     TooDeep,
+    InvalidProcessingRows,
     InvalidString { msg: String },
     InvalidTagId(u8),
 }
@@ -129,6 +130,7 @@ impl ParseError {
     fn describe(&self) -> String {
         match self {
             ParseError::TooDeep => "NBT nesting limit exceeded".into(),
+            ParseError::InvalidProcessingRows => "invalid PostProcessing rows".into(),
             ParseError::UnexpectedEnd => "unexpected end of NBT data".to_string(),
             ParseError::InvalidString { msg } => format!("invalid string in NBT: {msg}"),
             ParseError::InvalidTagId(id) => format!("unknown NBT tag id {id}"),
@@ -328,24 +330,49 @@ impl<'a> Reader<'a> {
 
     fn read_compound(&mut self, projection: Projection) -> Result<Nbt<'a>, ParseError> {
         let mut fields = Vec::new();
+        let mut processing = None;
         loop {
             let id = self.read_u8()?;
             if id == tag_id::END {
-                return Ok(Nbt::Compound(fields));
+                break;
             }
             let name = self.read_text()?;
             let field = projection.field(&name);
+            let start = self.pos;
             let value = self.read_value(id, field)?;
-            if field != Projection::Discard {
+            if projection == Projection::Level && name == "PostProcessing" {
+                // The discard decoder has validated the entire list. Delay
+                // allocating even its shape until we know Biomes is absent.
+                processing = Some((id, &self.data[start..self.pos]));
+            } else if field != Projection::Discard {
                 // A palette entry often has just a name. Avoid allocating
                 // room for four fields when its end tag is already next.
-                if fields.is_empty() && self.data.get(self.pos) == Some(&tag_id::END) {
+                if fields.is_empty()
+                    && processing.is_none()
+                    && self.data.get(self.pos) == Some(&tag_id::END)
+                {
                     self.pos += 1;
                     return Ok(Nbt::Compound(vec![(name, value)]));
                 }
                 fields.push((name, value));
             }
         }
+        if let Some((id, bytes)) =
+            processing.filter(|_| !fields.iter().any(|(key, _)| key == "Biomes"))
+        {
+            let (tag_id::LIST, Some(&[kind, a, b, c, d])) = (id, bytes.first_chunk::<5>()) else {
+                return Err(ParseError::InvalidProcessingRows);
+            };
+            let rows = u32::from_be_bytes([a, b, c, d]) as usize;
+            if rows > 256 || (rows != 0 && kind != tag_id::LIST) {
+                return Err(ParseError::InvalidProcessingRows);
+            }
+            fields.push((
+                "PostProcessing".into(),
+                Nbt::List(vec![Nbt::List(Vec::new()); rows]),
+            ));
+        }
+        Ok(Nbt::Compound(fields))
     }
 }
 
@@ -393,6 +420,58 @@ mod tests {
         ));
         // A single surviving field cannot hide a truncated following tag.
         assert!(read_terrain(&bytes[..18]).is_err());
+    }
+
+    #[test]
+    fn projected_processing_keeps_only_missing_grid_dimensions() {
+        let level = b"\x0a\0\0\x0a\0\x05Level";
+        let rows = b"\x09\0\x0ePostProcessing\x09\0\0\0\x02\x02\0\0\0\x01\0\x17\0\0\0\0\0";
+        let biomes = b"\x0b\0\x06Biomes\0\0\0\x01\0\0\0\x02";
+        let bytes = [level.as_slice(), rows, &[0, 0]].concat();
+        let full = read(&bytes).unwrap().1;
+        let projected = read_terrain(&bytes).unwrap();
+        for (root, expected) in [(&full, 1), (&projected, 0)] {
+            let rows = root
+                .get("Level")
+                .unwrap()
+                .get("PostProcessing")
+                .unwrap()
+                .as_list()
+                .unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].as_list().unwrap().len(), expected);
+            assert!(rows[1].as_list().unwrap().is_empty());
+        }
+        for (first, second) in [
+            (rows.as_slice(), biomes.as_slice()),
+            (biomes.as_slice(), rows.as_slice()),
+        ] {
+            let bytes = [level.as_slice(), first, second, &[0, 0]].concat();
+            let root = read_terrain(&bytes).unwrap();
+            let level = root.get("Level").unwrap();
+            assert!(level.get("Biomes").is_some());
+            assert!(level.get("PostProcessing").is_none());
+        }
+        for len in level.len()..bytes.len() {
+            assert!(read_terrain(&bytes[..len]).is_err());
+        }
+    }
+
+    #[test]
+    fn projected_processing_rejects_invalid_shapes_before_allocating_rows() {
+        let mut bytes = b"\x0a\0\0\x0a\0\x05Level\x09\0\x0ePostProcessing".to_vec();
+        let start = bytes.len();
+        bytes.extend(b"\x02\0\0\0\x01\0\x17\0\0");
+        assert!(read(&bytes).is_ok());
+        assert!(read_terrain(&bytes).is_err());
+        for count in [0_u32, 256, 257] {
+            bytes.truncate(start);
+            bytes.push(tag_id::LIST);
+            bytes.extend(count.to_be_bytes());
+            bytes.resize(bytes.len() + 5 * count as usize + 2, 0);
+            assert!(read(&bytes).is_ok());
+            assert_eq!(read_terrain(&bytes).is_ok(), count <= 256);
+        }
     }
 
     #[test]
