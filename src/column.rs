@@ -92,6 +92,66 @@ pub(crate) fn scan<'a>(
     .at(bx, bz)
 }
 
+// Four bits per block allow one bit per palette entry in each mask.
+// A column only needs the next visible block, the next dry block under
+// water, or (for caves) an opening below a roof. An invalid index is
+// absent from all masks and cannot open a cave.
+#[derive(Clone, Copy, Default)]
+struct Candidates {
+    visible: u16,
+    dry: u16,
+    opening: u16,
+}
+
+impl Candidates {
+    fn new(palette: &[BlockDef], caves: bool) -> Self {
+        let mut masks = Self::default();
+        for (id, def) in palette.iter().enumerate() {
+            let bit = 1 << id;
+            if def.transparent || (caves && def.foliage) {
+                masks.opening |= bit;
+            } else {
+                masks.visible |= bit;
+                if !def.water {
+                    masks.dry |= bit;
+                }
+            }
+        }
+        masks
+    }
+
+    #[inline]
+    fn next(
+        self,
+        data: &[u64],
+        x: usize,
+        z: usize,
+        end: &mut usize,
+        opening: bool,
+        underwater: bool,
+    ) -> Option<(usize, usize)> {
+        let mask = if opening {
+            self.opening
+        } else if underwater {
+            self.dry
+        } else {
+            self.visible
+        };
+        if mask == 0 {
+            return None;
+        }
+        let shift = x * 4;
+        while *end > 0 {
+            *end -= 1;
+            let id = ((data[*end * 16 + z] >> shift) & 15) as usize;
+            if mask & (1 << id) != 0 {
+                return Some((*end, id));
+            }
+        }
+        None
+    }
+}
+
 /// Shared bounds and rendering settings for every column in one chunk.
 pub(crate) struct Scanner<'a, 'b> {
     chunk: &'a Chunk,
@@ -100,6 +160,8 @@ pub(crate) struct Scanner<'a, 'b> {
     view: VerticalView,
     end: usize,
     row_top: [u8; 16],
+    candidates: [Option<Candidates>; 24],
+    packed: bool,
     columns: bool,
     floor: bool,
     last_biome: Option<(&'a str, BiomeDef)>,
@@ -145,6 +207,8 @@ impl<'a, 'b> Scanner<'a, 'b> {
             view,
             end,
             row_top: [15; 16],
+            candidates: [None; 24],
+            packed: false,
             columns: options.columns,
             floor: options.columns || options.water,
             last_biome: None,
@@ -155,12 +219,37 @@ impl<'a, 'b> Scanner<'a, 'b> {
         self.end == 0
     }
 
+    /// Only prepare palette masks for dense pixel scans. Keep the stack
+    /// bounded to a standard 384-block dimension. Deeper sections of
+    /// custom worlds continue through the general decoder.
+    pub(crate) fn prepare_pixels(&mut self) {
+        if self.columns || matches!(self.view, VerticalView::Layer(_)) {
+            return;
+        }
+        self.skip_clear_rows();
+        let caves = matches!(self.view, VerticalView::Caves(_));
+        for (slot, i) in self.candidates.iter_mut().zip((0..self.end).rev()) {
+            let section = &self.chunk.sections[i];
+            let Some(palette) = self.defs.get(i) else {
+                continue;
+            };
+            if section.blocks.is_empty()
+                && section.block_data.len() == 256
+                && (1..=16).contains(&palette.len())
+                && palette.len() == section.block_palette.len()
+            {
+                self.packed = true;
+                *slot = Some(Candidates::new(palette, caves));
+            }
+        }
+    }
+
     // With four-bit palette indices each u64 covers an entire X row.
     // Bound all sixteen vertical scans with one comparison per layer of
     // clear sky. A single different nibble keeps that row for normal
     // scanning, including water, malformed indices and transparent roofs.
-    pub(crate) fn skip_clear_rows(&mut self) {
-        if self.columns || !matches!(self.view, VerticalView::Surface | VerticalView::Below(_)) {
+    fn skip_clear_rows(&mut self) {
+        if !matches!(self.view, VerticalView::Surface | VerticalView::Below(_)) {
             return;
         }
         let Some(i) = self.end.checked_sub(1) else {
@@ -204,15 +293,26 @@ impl<'a, 'b> Scanner<'a, 'b> {
         }
     }
 
+    // Specialize the pixel loop so sparse samples, old chunks and layer
+    // views never look up a mask. Inlining lets the renderer elide unused
+    // metadata in the returned column when rendering pixels alone.
+    #[inline(always)]
     pub(crate) fn at(&mut self, bx: usize, bz: usize) -> ScannedColumn<'a> {
         if self.columns {
-            self.scan::<true>(bx, bz)
+            self.scan::<true, false>(bx, bz)
+        } else if self.packed {
+            self.scan::<false, true>(bx, bz)
         } else {
-            self.scan::<false>(bx, bz)
+            self.scan::<false, false>(bx, bz)
         }
     }
 
-    fn scan<const COLUMNS: bool>(&mut self, bx: usize, bz: usize) -> ScannedColumn<'a> {
+    #[inline(always)]
+    fn scan<const COLUMNS: bool, const PACKED: bool>(
+        &mut self,
+        bx: usize,
+        bz: usize,
+    ) -> ScannedColumn<'a> {
         let Self {
             chunk,
             defs,
@@ -257,16 +357,46 @@ impl<'a, 'b> Scanner<'a, 'b> {
             } else {
                 0
             };
-            for cy in (bottom..=top).rev() {
-                let Some(reference) = chunk.block_ref(section, bx, cy, bz) else {
-                    continue;
-                };
-                let def = match reference {
-                    BlockRef::Palette(index, _) => match section_defs.get(index) {
-                        Some(def) => *def,
-                        None => continue,
-                    },
-                    BlockRef::Legacy(key) => table.resolve_legacy_block(key),
+            let candidates = if PACKED {
+                self.candidates
+                    .get(self.end - 1 - section_index)
+                    .copied()
+                    .flatten()
+            } else {
+                None
+            };
+            let mut end = top + 1;
+            while end > bottom {
+                let (cy, reference, def) = if let Some(masks) = candidates {
+                    let Some((cy, id)) = masks.next(
+                        &section.block_data,
+                        bx,
+                        bz,
+                        &mut end,
+                        roof && !gap,
+                        under_water,
+                    ) else {
+                        break;
+                    };
+                    (
+                        cy,
+                        BlockRef::Palette(id, &section.block_palette[id]),
+                        section_defs[id],
+                    )
+                } else {
+                    end -= 1;
+                    let cy = end;
+                    let Some(reference) = chunk.block_ref(section, bx, cy, bz) else {
+                        continue;
+                    };
+                    let def = match reference {
+                        BlockRef::Palette(index, _) => match section_defs.get(index) {
+                            Some(def) => *def,
+                            None => continue,
+                        },
+                        BlockRef::Legacy(key) => table.resolve_legacy_block(key),
+                    };
+                    (cy, reference, def)
                 };
                 let y = section.y * 16 + cy as i32;
 
@@ -895,6 +1025,93 @@ mod tests {
     }
 
     #[test]
+    fn packed_pixels_match_general_scan_across_section_boundaries() {
+        use crate::VerticalView::*;
+        let table = table();
+        let mut stairs = state("minecraft:oak_stairs");
+        stairs
+            .properties
+            .push(("waterlogged".into(), "true".into()));
+        let mut palette = vec![
+            state("minecraft:stone"),
+            state("minecraft:water"),
+            state("minecraft:glass"),
+            stairs,
+            state("minecraft:grass_block"),
+        ];
+        let mut sections = vec![section(-2, &palette, |_, _, _| 0)];
+        // Index 15 is missing here. It must not count as a cave opening.
+        sections.push(section(-1, &palette, |x, y, z| match x {
+            0 => 15,
+            1 => 1,
+            2 => 4,
+            _ if y > z => 2,
+            _ => (x % 5) as u64,
+        }));
+        palette.resize(16, state("minecraft:air"));
+        sections.push(section(0, &palette, |x, y, z| match x {
+            0..=2 => 0,
+            3 => 1,
+            _ if y > z => 15,
+            _ => ((x * 7 + y * 3 + z) % 5) as u64,
+        }));
+        let chunk = chunk(sections);
+        let mut defs = crate::cache::resolve_sections(&chunk, &table);
+        for palette in &mut defs {
+            palette[4].foliage = true;
+        }
+        for view in [Surface, Below(7), Below(-1), Caves(15), Caves(6), Caves(-3)] {
+            for water in [true, false] {
+                let options = crate::RenderOptions {
+                    columns: false,
+                    water,
+                    ..Default::default()
+                };
+                let mut plain = Scanner::new(&chunk, &defs, &table, view, &options);
+                let mut packed = Scanner::new(&chunk, &defs, &table, view, &options);
+                packed.prepare_pixels();
+                assert!(packed.packed);
+                for z in 0..16 {
+                    for x in 0..16 {
+                        assert_eq!(
+                            packed.at(x, z),
+                            plain.at(x, z),
+                            "{view:?} water={water} at {x},{z}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_scan_continues_through_wider_and_deeper_sections() {
+        let table = table();
+        let mut sections = vec![section(-26, &[state("minecraft:stone")], |_, _, _| 0)];
+        for y in -25..0 {
+            sections.push(section(y, &[state("minecraft:water")], |_, _, _| 0));
+        }
+        // Five-bit indices, with the first entry repeated at every position.
+        sections[18]
+            .block_palette
+            .resize(17, state("minecraft:air"));
+        sections[18].block_data = vec![0; 342];
+        let chunk = chunk(sections);
+        let defs = crate::cache::resolve_sections(&chunk, &table);
+        let options = crate::RenderOptions {
+            columns: false,
+            water: true,
+            ..Default::default()
+        };
+        let mut scanner = Scanner::new(&chunk, &defs, &table, VerticalView::Surface, &options);
+        let expected = scanner.at(15, 15);
+        assert_eq!(expected.floor_y, Some(-401));
+        scanner.prepare_pixels();
+        assert!(scanner.candidates[7].is_none());
+        assert_eq!(scanner.at(15, 15), expected);
+    }
+
+    #[test]
     fn clear_rows_only_bound_the_first_section_of_pixel_scans() {
         use crate::VerticalView::*;
         let table = table();
@@ -928,7 +1145,7 @@ mod tests {
                 };
                 let mut reference = Scanner::new(&chunk, &defs, &table, view, &options);
                 let mut bounded = Scanner::new(&chunk, &defs, &table, view, &options);
-                bounded.skip_clear_rows();
+                bounded.prepare_pixels();
                 let expected = if !columns && matches!(view, Surface | Below(_)) {
                     std::array::from_fn(|z| z as u8)
                 } else {

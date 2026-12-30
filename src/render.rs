@@ -507,6 +507,7 @@ impl Buffers {
         }
     }
 
+    #[inline(always)]
     fn record(
         &mut self,
         index: usize,
@@ -617,7 +618,7 @@ fn draw_chunk(
         return;
     }
     if stride <= 2 {
-        scanner.skip_clear_rows();
+        scanner.prepare_pixels();
     }
     let px0 = chunk.x * 16 - min_x;
     let pz0 = chunk.z * 16 - min_z;
