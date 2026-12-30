@@ -324,7 +324,12 @@ mod tests {
         (2200, "1.15"),
         (2504, "1.16"),
         (2681, "1.17"),
-        (2834, "1.18"),
+        (2833, "1.17"),
+        (2834, "21w37a"),
+        (2837, "21w37a"),
+        (2838, "21w40a"),
+        (2842, "21w40a"),
+        (2843, "1.18"),
         (2975, "1.18"),
         (3080, "1.19"),
         (3207, "1.20"),
@@ -351,6 +356,46 @@ mod tests {
                 "data version {data_version} selected {}",
                 mapping.version
             );
+        }
+    }
+
+    #[test]
+    fn snapshot_biome_tints_follow_the_registry_transitions() {
+        use crate::color::UNKNOWN_BIOME;
+        let numeric = load(2730).unwrap();
+        let early = load(2837).unwrap();
+        let renamed = load(2838).unwrap();
+        let release = load(2843).unwrap();
+        for (name, id) in [
+            ("minecraft:mountains", 3),
+            ("minecraft:snowy_tundra", 12),
+            ("minecraft:swamp_hills", 134),
+            ("minecraft:modified_badlands_plateau", 167),
+        ] {
+            let index = early.table.resolve_biome(name);
+            assert_ne!(index, UNKNOWN_BIOME);
+            let tint = early.table.biome(index);
+            let expected = numeric.table.legacy_biome(id);
+            assert_eq!(tint.grass, expected.grass);
+            assert_eq!(tint.foliage, expected.foliage);
+            assert_eq!(tint.water, expected.water);
+            assert_eq!(renamed.table.resolve_biome(name), UNKNOWN_BIOME);
+        }
+        let ocean = "minecraft:deep_warm_ocean";
+        for table in [&early.table, &renamed.table] {
+            assert_eq!(table.biome(table.resolve_biome(ocean)).water, 0x43d5ee);
+            assert_eq!(table.resolve_biome("example:mountains"), UNKNOWN_BIOME);
+        }
+        assert_eq!(release.table.resolve_biome(ocean), UNKNOWN_BIOME);
+        // Names understood by the original table remain valid, including
+        // newer spellings written by editors into older chunks.
+        for (name, expected) in &release.table.biomes {
+            for table in [&early.table, &renamed.table] {
+                let tint = table.biome(table.resolve_biome(name));
+                assert_eq!(tint.grass, expected.grass);
+                assert_eq!(tint.foliage, expected.foliage);
+                assert_eq!(tint.water, expected.water);
+            }
         }
     }
 

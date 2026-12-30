@@ -29,6 +29,18 @@ Wooden fences, gates, stairs and slabs use the plank color for their
 species. Horizontal logs and bark blocks use the side texture, while
 upright logs use their end grain. No client assets are included.
 
+The Java source named `colors_21w37a.json` contains the release biome names.
+Two native deltas preserve earlier 1.18 palettes. The first uses the same
+block definitions and keeps all previously recognized spellings. For the
+older names it uses the corresponding 1.17 numeric tints, plus the frozen
+and jagged peak colors for snowcapped and lofty peaks. The second removes
+38 names at [21w40a](https://www.minecraft.net/en-us/article/minecraft-snapshot-21w40a).
+Deep warm ocean keeps its own tint through DataVersion 2842.
+The registry checks used the [21w37a](https://github.com/misode/mcmeta/blob/aa312a0a6db0ab001dc5aeed18af6f1fedd1f303/data/worldgen/biome/data.json),
+[21w40a](https://github.com/misode/mcmeta/blob/cc720ce9cabb5a19649061357538be9033114888/data/worldgen/biome/data.json)
+and [21w43a](https://github.com/misode/mcmeta/blob/407c39dbb16b9b554d2912638938471636b2b333/data/worldgen/biome/data.json)
+summaries from misode/mcmeta.
+
 The 26.3 import also assigns the full concrete block color to its stairs
 and slabs. The game can store a default state as a bare name. For the
 112 state-dependent blocks in 26.3 and 115 in 26.4, the compiler selects

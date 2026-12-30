@@ -89,8 +89,22 @@ const VERSIONS: &[VersionSpec] = &[
         biome_keys: BiomeKeys::Ids,
     },
     VersionSpec {
-        label: "1.18",
+        // The source labeled 21w37a already uses the release biome names.
+        // Preserve the two earlier registries as native deltas on import.
+        label: "21w37a",
         min_data_version: 2834,
+        raw: None,
+        biome_keys: BiomeKeys::Names,
+    },
+    VersionSpec {
+        label: "21w40a",
+        min_data_version: 2838,
+        raw: None,
+        biome_keys: BiomeKeys::Names,
+    },
+    VersionSpec {
+        label: "1.18",
+        min_data_version: 2843,
         raw: Some("java_1_18/colors_21w37a.json"),
         biome_keys: BiomeKeys::Names,
     },
