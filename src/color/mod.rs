@@ -5,8 +5,9 @@
 //! [`BiomeDef`]. It contains no serialization or file-system knowledge; the
 //! parsers live in [`crate::mapping`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 /// Which biome tint should be multiplied into a block's base color.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,18 +109,10 @@ impl BiomeDef {
 /// A parsed color mapping table for one Minecraft version.
 #[derive(Debug)]
 pub struct ColorTable {
-    /// Block name -> per-state color definitions.
-    pub(crate) blocks: HashMap<String, StateColors>,
-    /// Transparent block names (runtime sets from color_properties.json).
-    pub(crate) transparent: Vec<String>,
-    pub(crate) water: Vec<String>,
-    pub(crate) foliage: Vec<String>,
+    /// Versions with only biome changes reuse the same resolved block states.
+    pub(crate) blocks: Arc<BlockPalette>,
     /// Biome name -> tints, kept sorted so indices are stable & deterministic.
     pub(crate) biomes: Vec<(String, BiomeDef)>,
-    /// Every block name the table can render without falling back to white:
-    /// the color-map keys plus the runtime-only names from
-    /// `color_properties.json` (air, water, leaves, ...).
-    pub(crate) known: HashSet<String>,
     /// Tints keyed by numeric biome id (Minecraft 1.9-1.17 used integer biome
     /// ids instead of namespaced names). Indexed by biome id, `None` = no tint
     /// data for that id.
@@ -148,6 +141,45 @@ pub(crate) enum StateColors {
     },
 }
 
+pub(crate) type BlockPalette = HashMap<String, StateColors>;
+
+const UNKNOWN_BLOCK: BlockDef = BlockDef {
+    color: 0xFFFFFF,
+    ..UNKNOWN_LEGACY_BLOCK
+};
+
+/// Apply the runtime properties once to both fallback and explicit states.
+/// Property-only names such as air are known even without a color entry.
+pub(crate) fn prepare_blocks(
+    mut blocks: BlockPalette,
+    transparent: &[String],
+    water: &[String],
+    foliage: &[String],
+) -> Arc<BlockPalette> {
+    let mut mark = |names: &[String], set: fn(&mut BlockDef)| {
+        for name in names {
+            match blocks
+                .entry(name.clone())
+                .or_insert(StateColors::Single(UNKNOWN_BLOCK))
+            {
+                StateColors::Single(def) => set(def),
+                StateColors::Multi {
+                    states, default, ..
+                } => {
+                    set(default);
+                    for def in states.values_mut() {
+                        set(def);
+                    }
+                }
+            }
+        }
+    };
+    mark(transparent, |def| def.transparent = true);
+    mark(water, |def| def.water = true);
+    mark(foliage, |def| def.foliage = true);
+    Arc::new(blocks)
+}
+
 static NEXT_TABLE_ID: AtomicU64 = AtomicU64::new(1);
 
 impl ColorTable {
@@ -167,37 +199,23 @@ impl ColorTable {
     /// blocks added after the embedded table for the world's version, or a
     /// palette encoding this build does not understand (an empty name).
     pub fn is_known(&self, name: &str) -> bool {
-        !name.is_empty() && self.known.contains(name)
+        !name.is_empty() && self.blocks.contains_key(name)
     }
 
     /// Resolves a block (name + optional properties) into a render block.
     pub fn resolve_block(&self, name: &str, properties: &[(&str, &str)]) -> BlockDef {
-        let def = match self.blocks.get(name) {
-            Some(StateColors::Single(def)) => Some(*def),
+        match self.blocks.get(name) {
+            Some(StateColors::Single(def)) => *def,
             Some(StateColors::Multi {
                 keys,
                 states,
                 default,
             }) => {
                 let when = canonical_when(properties, keys);
-                states.get(&when).copied().or(Some(*default))
+                *states.get(&when).unwrap_or(default)
             }
-            None => None,
-        };
-
-        let mut def = def.unwrap_or(BlockDef {
-            color: 0xFFFFFF,
-            tint: TintKind::None,
-            transparent: false,
-            water: false,
-            foliage: false,
-        });
-
-        // The runtime sets from color_properties.json take precedence.
-        def.transparent = self.transparent.iter().any(|t| t == name);
-        def.water = self.water.iter().any(|t| t == name);
-        def.foliage = self.foliage.iter().any(|t| t == name);
-        def
+            None => UNKNOWN_BLOCK,
+        }
     }
 
     /// Resolves a biome name into an index usable with [`ColorTable::biome`].

@@ -5,8 +5,6 @@
 //! id with grass/foliage/water tints. It produces the same [`ColorTable`]
 //! model as the JSON adapter.
 
-use std::collections::{HashMap, HashSet};
-
 use crate::color::{BiomeDef, BlockDef, ColorTable, TintKind, UNKNOWN_LEGACY_BLOCK};
 use crate::error::WorldError;
 
@@ -76,12 +74,8 @@ impl ColorTable {
         }
 
         Ok(ColorTable {
-            blocks: HashMap::new(),
-            transparent: Vec::new(),
-            water: Vec::new(),
-            foliage: Vec::new(),
+            blocks: Default::default(),
             biomes: Vec::new(),
-            known: HashSet::new(),
             legacy_biomes: Some(legacy_biomes),
             legacy_blocks: Some(rows.into_iter().map(Vec::into_boxed_slice).collect()),
             id: ColorTable::next_id(),

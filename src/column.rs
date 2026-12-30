@@ -713,7 +713,6 @@ mod tests {
     use super::*;
     use crate::chunk::{Chunk, ChunkFormat, LegacyBiomes, Section};
     use crate::color::StateColors;
-    use std::collections::HashSet;
 
     fn state(name: &str) -> BlockState {
         BlockState {
@@ -735,7 +734,6 @@ mod tests {
     /// A small table with the handful of blocks and one biome the tests use.
     fn table() -> ColorTable {
         let mut blocks = HashMap::new();
-        let mut known = HashSet::new();
         for (name, block) in [
             ("minecraft:air", def(0, TintKind::None, true, false)),
             (
@@ -764,13 +762,9 @@ mod tests {
             ),
         ] {
             blocks.insert(name.to_string(), StateColors::Single(block));
-            known.insert(name.to_string());
         }
         ColorTable {
-            blocks,
-            transparent: vec!["minecraft:air".to_string(), "minecraft:glass".to_string()],
-            water: vec!["minecraft:water".to_string()],
-            foliage: Vec::new(),
+            blocks: blocks.into(),
             biomes: vec![(
                 "minecraft:plains".to_string(),
                 BiomeDef {
@@ -780,7 +774,6 @@ mod tests {
                     dry_foliage: 0,
                 },
             )],
-            known,
             legacy_biomes: None,
             legacy_blocks: None,
             id: ColorTable::next_id(),

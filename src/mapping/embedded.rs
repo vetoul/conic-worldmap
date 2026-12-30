@@ -11,13 +11,15 @@
 //! block it cannot resolve is reported through
 //! [`crate::RenderResult::unknown_blocks`].
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
 use std::sync::{Arc, OnceLock};
 
 use serde::Deserialize;
 
-use crate::color::{BiomeDef, BlockDef, ColorTable, StateColors, TintKind};
+use crate::color::{
+    prepare_blocks, BiomeDef, BlockDef, BlockPalette, ColorTable, StateColors, TintKind,
+};
 use crate::error::WorldError;
 
 /// Blob schema version. Bumped only for an incompatible layout.
@@ -55,6 +57,8 @@ struct CompiledVersion {
     /// `"names"` (1.18+) or `"ids"` (1.13-1.17).
     #[serde(default)]
     biome_keys: String,
+    #[serde(skip)]
+    blocks: OnceLock<Result<Arc<BlockPalette>, String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -165,16 +169,39 @@ fn select_version(compiled: &CompiledMapping, data_version: i32) -> usize {
         .unwrap_or(0)
 }
 
-fn materialize(compiled: &CompiledMapping, index: usize) -> Result<ColorTable, WorldError> {
-    let version = &compiled.versions[index];
-    if version.kind == "pre_flattening" {
-        return ColorTable::load_pre_flattening(
-            &compiled.pre_flattening.colors_csv,
-            &compiled.pre_flattening.biome_colors_csv,
-        );
-    }
+/// Select the last version that changed any block, including removals.
+/// Each biome table keeps its own ID and never initializes another table.
+fn shared_blocks(
+    compiled: &CompiledMapping,
+    index: usize,
+) -> Result<Arc<BlockPalette>, WorldError> {
+    let source = compiled
+        .blocks
+        .values()
+        .filter_map(|timeline| {
+            timeline
+                .iter()
+                .rev()
+                .find(|[start, _]| *start <= index as i32)
+        })
+        .map(|[start, _]| *start)
+        .max()
+        .unwrap_or(index as i32);
+    let version = compiled
+        .versions
+        .get(source as usize)
+        .ok_or_else(|| bad_blob("block version out of range"))?;
+    version
+        .blocks
+        .get_or_init(|| build_blocks(compiled, source).map_err(|err| err.to_string()))
+        .clone()
+        .map_err(WorldError::Color)
+}
 
-    let version_index = index as i32;
+fn build_blocks(
+    compiled: &CompiledMapping,
+    version_index: i32,
+) -> Result<Arc<BlockPalette>, WorldError> {
     let mut blocks: HashMap<String, StateColors> = HashMap::with_capacity(compiled.blocks.len());
     for (name, timeline) in &compiled.blocks {
         let Some(layout_index) = timeline_at(timeline, version_index) else {
@@ -213,11 +240,25 @@ fn materialize(compiled: &CompiledMapping, index: usize) -> Result<ColorTable, W
     }
 
     let properties = &compiled.properties;
-    let mut known: HashSet<String> = blocks.keys().cloned().collect();
-    known.extend(properties.transparent.iter().cloned());
-    known.extend(properties.water.iter().cloned());
-    known.extend(properties.foliage.iter().cloned());
+    Ok(prepare_blocks(
+        blocks,
+        &properties.transparent,
+        &properties.water,
+        &properties.foliage,
+    ))
+}
 
+fn materialize(compiled: &CompiledMapping, index: usize) -> Result<ColorTable, WorldError> {
+    let version = &compiled.versions[index];
+    if version.kind == "pre_flattening" {
+        return ColorTable::load_pre_flattening(
+            &compiled.pre_flattening.colors_csv,
+            &compiled.pre_flattening.biome_colors_csv,
+        );
+    }
+
+    let version_index = index as i32;
+    let blocks = shared_blocks(compiled, index)?;
     let (biomes, legacy_biomes) = if version.biome_keys == "ids" {
         let mut slots: Vec<Option<BiomeDef>> = vec![None; 256];
         let entries = compiled
@@ -248,11 +289,7 @@ fn materialize(compiled: &CompiledMapping, index: usize) -> Result<ColorTable, W
 
     Ok(ColorTable {
         blocks,
-        transparent: properties.transparent.clone(),
-        water: properties.water.clone(),
-        foliage: properties.foliage.clone(),
         biomes,
-        known,
         legacy_biomes,
         legacy_blocks: None,
         id: ColorTable::next_id(),
@@ -356,6 +393,29 @@ mod tests {
                 "data version {data_version} selected {}",
                 mapping.version
             );
+        }
+    }
+
+    #[test]
+    fn biome_only_revisions_share_block_storage_but_keep_unique_table_ids() {
+        let compiled = compiled().unwrap();
+        for (index, pair) in compiled.versions.windows(2).enumerate() {
+            if pair[0].kind != "blocks" || pair[1].kind != "blocks" {
+                continue;
+            }
+            let first = table(pair[0].min_data_version).unwrap();
+            let next = table(pair[1].min_data_version).unwrap();
+            let same = compiled.blocks.values().all(|timeline| {
+                timeline_at(timeline, index as i32) == timeline_at(timeline, index as i32 + 1)
+            });
+            assert_eq!(
+                Arc::ptr_eq(&first.blocks, &next.blocks),
+                same,
+                "{} to {}",
+                pair[0].label,
+                pair[1].label,
+            );
+            assert_ne!(first.id(), next.id());
         }
     }
 

@@ -9,11 +9,11 @@
 
 mod base64;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
 use serde_json::Value;
 
-use crate::color::{BiomeDef, BlockDef, ColorTable, StateColors, TintKind};
+use crate::color::{prepare_blocks, BiomeDef, BlockDef, ColorTable, StateColors, TintKind};
 use crate::error::WorldError;
 
 // BlockColor.properties bits (from the JSON).
@@ -67,21 +67,9 @@ impl ColorTable {
         let water = parse_string_list(properties.get("water"));
         let foliage = parse_string_list(properties.get("foliage"));
 
-        // Air and a few special blocks have no entry in the color map; they
-        // are described entirely by `color_properties.json` and must not be
-        // reported as unknown.
-        let mut known: HashSet<String> = blocks.keys().cloned().collect();
-        known.extend(transparent.iter().cloned());
-        known.extend(water.iter().cloned());
-        known.extend(foliage.iter().cloned());
-
         Ok(ColorTable {
-            blocks,
-            transparent,
-            water,
-            foliage,
+            blocks: prepare_blocks(blocks, &transparent, &water, &foliage),
             biomes,
-            known,
             legacy_biomes,
             legacy_blocks: None,
             id: ColorTable::next_id(),
@@ -319,6 +307,42 @@ mod tests {
 
     fn inline_table(colors: &str) -> ColorTable {
         ColorTable::load(colors, PROPERTIES).unwrap()
+    }
+
+    #[test]
+    fn runtime_flags_cover_states_defaults_and_names_without_colors() {
+        let colors = r#"{
+            "states": {"age": {"young": 0}},
+            "colors": {
+                "example:plant": {"default": "127788", "states": {"AQ==": "aabbcc"}},
+                "example:stone": "111111"
+            },
+            "tints": {"minecraft:plains": ["91bd59", "77ab2f", "3f76e4"]}
+        }"#;
+        let properties = r#"{
+            "transparent": ["example:plant", "example:air", "example:plant"],
+            "water": ["example:air", "example:stone"],
+            "foliage": ["example:plant"]
+        }"#;
+        let table = ColorTable::load(colors, properties).unwrap();
+        let state = table.resolve_block("example:plant", &[("age", "young")]);
+        let fallback = table.resolve_block("example:plant", &[]);
+        assert_eq!(state.color, 0xaabbcc);
+        assert_eq!(fallback.color, 0x127788);
+        for def in [state, fallback] {
+            assert!(def.transparent && def.foliage && !def.water);
+        }
+        assert!(table.is_known("example:air"));
+        let air = table.resolve_block("example:air", &[]);
+        assert!(air.water && air.transparent && !air.foliage);
+        assert_eq!(air.color, 0xffffff);
+        let stone = table.resolve_block("example:stone", &[]);
+        assert_eq!(stone.color, 0x111111);
+        assert!(stone.water && !stone.transparent && !stone.foliage);
+        let unknown = table.resolve_block("example:unknown", &[]);
+        assert!(!table.is_known("example:unknown"));
+        assert_eq!(unknown.color, 0xffffff);
+        assert!(!unknown.water && !unknown.transparent && !unknown.foliage);
     }
 
     #[test]
